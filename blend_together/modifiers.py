@@ -235,6 +235,42 @@ def _validated(obj, kind, key, value, prop):
     return value
 
 
+def _input_value(owner, socket, key, old, new):
+    if socket.socket_type in nodegroups._REFS:
+        if new is not None:
+            if not isinstance(new, str) or not new or "\0" in new:
+                raise ValueError("Invalid group input reference")
+            new = getattr(bpy.data, nodegroups._REFS[socket.socket_type]).get(new)
+            if new is None or new == owner:
+                raise ValueError("Missing or circular group input")
+    elif isinstance(old, list):
+        if not isinstance(new, list) or len(new) != len(old):
+            raise ValueError("Invalid group input dimensions")
+        for number in new:
+            _numeric(number, key)
+    elif type(new) is not type(old):
+        raise ValueError("Invalid group input type")
+    elif type(new) is not bool:
+        _numeric(new, key)
+        if type(new) is int and not -(2 ** 31) <= new < 2 ** 31:
+            raise ValueError("Invalid group input integer")
+    return new
+
+
+def _check_inputs(obj, group, spec):
+    # A missing modifier has no local input properties yet. Validate against
+    # the complete receiving interface before removing any other stack entry.
+    inputs = spec.get("inputs", {})
+    sockets = {_input_key(s, True): s for s in group.interface.items_tree
+               if s.item_type == "SOCKET" and s.in_out == "INPUT" and
+               (s.socket_type in _SOCKETS or s.socket_type in nodegroups._REFS)}
+    if not isinstance(inputs, dict) or inputs.keys() - sockets.keys():
+        raise ValueError("Invalid or outdated group input table")
+    for key, new in inputs.items():
+        socket = sockets[key]
+        _input_value(obj, socket, key, _plain(socket.default_value), new)
+
+
 def _node_plan(m, item, shared=False):
     if not m.node_group or m.node_group.name != item.get("group"):
         return []
@@ -246,25 +282,7 @@ def _node_plan(m, item, shared=False):
         key = _input_key(socket, shared)
         if key not in inputs or inputs[key] == old:
             continue
-        new = inputs[key]
-        if socket.socket_type in nodegroups._REFS:
-            if new is not None:
-                if not isinstance(new, str) or not new or "\0" in new:
-                    raise ValueError("Invalid group input reference")
-                new = getattr(bpy.data, nodegroups._REFS[socket.socket_type]).get(new)
-                if new is None or new == m.id_data:
-                    raise ValueError("Missing or circular group input")
-        elif isinstance(old, list):
-            if not isinstance(new, list) or len(new) != len(old):
-                raise ValueError("Invalid group input dimensions")
-            for number in new:
-                _numeric(number, key)
-        elif type(new) is not type(old):
-            raise ValueError("Invalid group input type")
-        elif type(new) is not bool:
-            _numeric(new, key)
-            if type(new) is int and not -(2 ** 31) <= new < 2 ** 31:
-                raise ValueError("Invalid group input integer")
+        new = _input_value(m.id_data, socket, key, old, inputs[key])
         changes.append((socket.identifier, entry, new))
     return changes
 
@@ -303,6 +321,7 @@ def apply_modifiers(obj, stack):
                     raise ValueError("Missing or unsupported Geometry Nodes group")
                 if current and current.node_group and not nodegroups.can_bind(current.node_group):
                     raise ValueError("Local-only Geometry Nodes modifier")
+                _check_inputs(obj, group, spec)
                 if current and current.node_group == group:
                     nodes.extend((current, *change) for change in _node_plan(current, spec, True))
                 bind[name] = (group, spec)

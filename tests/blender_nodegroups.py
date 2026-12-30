@@ -167,6 +167,54 @@ def shader():
     assert failures and any(s.item_type == "PANEL" for s in group.interface.items_tree)
 
 
+def failed_replay():
+    cube = bpy.data.objects["Cube"]
+    group = bpy.data.node_groups.new("Keep graph", "GeometryNodeTree")
+    socket(group, "Mesh", "Geometry", "OUTPUT")
+    socket(group, "Radius")
+    ico = group.nodes.new("GeometryNodeMeshIcoSphere")
+    join = group.nodes.new("GeometryNodeJoinGeometry")
+    output = group.nodes.new("NodeGroupOutput")
+    group.links.new(ico.outputs[0], join.inputs[0])
+    group.links.new(join.outputs[0], output.inputs[0])
+    cube.modifiers.new("Remote", "NODES").node_group = group
+    settings = wire(modifiers.capture_modifiers(cube))
+    cube.modifiers.clear()
+    local = cube.modifiers.new("Keep modifier", "BEVEL")
+    for inputs in ({"@1": "invalid"}, {"@44": 2.0}):
+        invalid = wire(settings)
+        invalid[0]["inputs"] = inputs
+        try:
+            modifiers.apply_modifiers(cube, invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid modifier input table was accepted")
+        assert list(cube.modifiers) == [local]
+    cube.modifiers.clear()
+
+    # Each invalid proposal would delete the local cube, rename a socket,
+    # then fail when realizing a link. No live nodes may change or disappear.
+    proposed = wire(nodegroups.capture(group))
+    proposed["layout"][1][1][0] = "Changed"
+    keep = group.nodes.new("GeometryNodeMeshCube")
+    original = wire(nodegroups.capture(group))
+    names = set(bpy.data.node_groups.keys())
+    for node in (join, output):
+        invalid = wire(proposed)
+        key = next(k for k in invalid if k.startswith(shaders._prefix(node.name) + "link/"))
+        if node == join:
+            invalid[key][0][1] = "Unknown"
+        else:
+            invalid[key][1] = "Unknown"
+        failures = {}
+        nodegroups.apply_all([("group/Keep graph", group.name, invalid)], failures)
+        assert failures and set(bpy.data.node_groups.keys()) == names
+        assert wire(nodegroups.capture(group)) == original and group.nodes.get(keep.name) == keep
+    install({group.name: proposed})
+    assert set(bpy.data.node_groups.keys()) == names
+
+
 def override_material():
     cube = bpy.data.objects["Cube"]
     mat = bpy.data.materials.new("Override")
@@ -207,6 +255,7 @@ assert bpy.app.background and not bpy.data.filepath
 geometry()
 nested_geometry()
 shader()
+failed_replay()
 override_material()
 builtin_nodes()
 print("Recreated native shader groups, nested geometry graphs and modifiers")

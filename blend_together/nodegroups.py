@@ -162,6 +162,19 @@ def _valid_option(kind, attr, val):
     return kind == "NodeSocketFloat" and _number(val)
 
 
+def _suffix(key):
+    # A node name may itself contain slashes or the substring "link/".
+    length, _, rest = key.partition(":")
+    if length.isascii() and length.isdecimal() and len(length) <= 3:
+        return rest[int(length):]
+    return ""
+
+
+def _structure(state):
+    return {key: value for key, value in state.items()
+            if key.startswith("node/") or _suffix(key).startswith(("/link/", "/node_tree"))}
+
+
 def _validate(state):
     family, sockets = state["layout"]
     if family not in _TREES or not isinstance(sockets, list) or len(sockets) > 128:
@@ -204,12 +217,7 @@ def _validate(state):
                     raise ValueError("Invalid nested group name")
                 refs.add(child)
     for key, spec in state.items():
-        # Restrict validation to the link fields. Node names may contain
-        # arbitrary punctuation, including slashes and the substring "link/".
-        length, _, rest = key.partition(":")
-        if not length.isascii() or not length.isdecimal() or len(length) > 3:
-            continue
-        if not rest[int(length):].startswith("/link/"):
+        if not _suffix(key).startswith("/link/"):
             continue
         if not isinstance(spec, list) or not spec or len(spec) > 1024:
             raise ValueError("Invalid group connection")
@@ -255,6 +263,20 @@ def _interface(group, sockets):
         api.remove(api.items_tree[-1])
 
 
+def _build(tree, state, change_layout):
+    if change_layout:
+        _interface(tree, state["layout"][1])
+    shaders.apply_tree(tree, state)
+
+
+def _checked_build(tree, state, change_layout, expected):
+    _build(tree, state, change_layout)
+    # Native node construction can silently skip a missing socket or an
+    # unavailable type. Verify actual links, including multi-input order.
+    if _structure(shaders.capture_tree(tree)) != expected:
+        raise ValueError("Incompatible node or socket in group")
+
+
 def apply_all(rows, failures):
     """Apply (topic, name, state) triples in dependency order, preserving orphans."""
     pending = {key: (topic, state) for topic, key, state in rows if state is not None}
@@ -282,12 +304,23 @@ def apply_all(rows, failures):
                 child = bpy.data.node_groups.get(ref)
                 if not child or child.bl_idname != family or (tree and child.contains_tree(tree)):
                     raise ValueError("Missing or recursive nested group")
+            expected = _structure(state)
             if not tree:
                 tree = bpy.data.node_groups.new(name, family)
                 created = True
-            if _layout(tree) != state["layout"]:
-                _interface(tree, state["layout"][1])
-            shaders.apply_tree(tree, state)
+                _checked_build(tree, state, True, expected)
+            else:
+                layout_changed = _layout(tree) != state["layout"]
+                if layout_changed or _structure(shaders.capture_tree(tree)) != expected:
+                    # Rehearse structural changes on an isolated copy. A
+                    # malformed socket must not first remove local nodes or
+                    # interface items. Skip the copy for ordinary value edits.
+                    scratch = tree.copy()
+                    try:
+                        _checked_build(scratch, state, layout_changed, expected)
+                    finally:
+                        bpy.data.node_groups.remove(scratch)
+                _build(tree, state, layout_changed)
             done.add(name)
             failures.pop(topic, None)
         except _ERRORS:
