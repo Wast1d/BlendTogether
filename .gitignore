@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+dist/
+*.blend*
+.venv/
+.ruff_cache/
