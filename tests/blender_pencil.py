@@ -156,6 +156,41 @@ def test_cached_capture():
     assert pencil.capture(data, old) == pencil.capture(data)
 
 
+def test_cached_replay():
+    src = pencil.blocks().new("Sender")
+    dst = pencil.blocks().new("Receiver")
+    drawing = src.layers.new("Layer").frames.new(1).drawing
+    for i in range(5):
+        line(drawing, 4, i)
+    copy(src, dst)
+    previous = pencil.capture(dst)
+    line(drawing, 4, 9)
+    expected = state(src)
+    with patch.object(pencil.mesh, "_pack", side_effect=AssertionError("repacked during replay")), \
+            patch.object(pencil.mesh, "_unpack", wraps=pencil.mesh._unpack) as unpack:
+        pencil.apply(dst, expected, previous)
+        assert unpack.call_count == 1
+    assert state(dst) == expected
+    # A stale snapshot never hides intervening Blender writes.
+    previous = pencil.capture(dst)
+    dst.layers[0].frames[0].drawing.strokes[2].points[0].radius = 3.125
+    with patch.object(pencil.mesh, "_pack", wraps=pencil.mesh._pack) as pack:
+        pencil.apply(dst, expected, previous)
+        assert pack.call_count == 1
+    assert state(dst) == expected
+    # Neither a modified local snapshot nor a peer-supplied list can
+    # introduce malformed data by comparing equal to a cached frame.
+    for field in ("blob", "boolean"):
+        forged = pencil.capture(dst)
+        row = forged["f:0:1"]["strokes"][0]
+        if field == "blob":
+            row[2] = "not encoded geometry"
+        else:
+            row[3]["cyclic"] = 1
+        reject(pencil.apply, dst, forged, forged)
+        assert state(dst) == expected
+
+
 def native_brush():
     # Earlier releases expose the operator with no executable background
     # callback. On 5.3+, replay a real brush and check the new timing/UV data.
@@ -284,6 +319,7 @@ if bpy.app.version >= (4, 3, 0):
     test_wire_replication()
     test_selection_and_cache()
     test_cached_capture()
+    test_cached_replay()
     run()
     if bpy.app.version >= (5, 3, 0):
         native_brush()

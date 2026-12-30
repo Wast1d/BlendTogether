@@ -128,13 +128,26 @@ def _check_points(points, names):
 
 class _Strokes(list):
     """Only snapshots retain local columns. Plain JSON lists never do."""
-    __slots__ = ("names", "offsets", "values", "curves")
+    __slots__ = ("names", "offsets", "values", "curves", "records")
+
+    def __init__(self):
+        super().__init__()
+        # The public list is editable. Keep a separate copy of the metadata
+        # and references to the original immutable packed strings. A modified
+        # snapshot is never a source of trusted bytes for the decoder.
+        self.records = []
+
+    def store(self, n, names, blob, props):
+        self.append([n, names, blob, props])
+        metadata = {k: v.copy() if isinstance(v, list) else v for k, v in props.items()}
+        self.records.append([n, names.copy(), blob, metadata])
 
     def changed(self, previous):
         # Compare packed point components in bulk. An ordinary append keeps
         # the previous offsets and needs a new blob only for the new stroke.
         mask = np.ones(len(self.offsets) - 1, dtype=bool)
-        if not isinstance(previous, _Strokes) or not previous:
+        if (not isinstance(previous, _Strokes) or not previous
+                or previous != previous.records):
             return mask
         common = min(len(previous), len(mask))
         if (previous.names != self.names or previous.curves.keys() != self.curves.keys()
@@ -187,28 +200,32 @@ def _capture_strokes(drawing, counts, buffers, previous):
     if strokes.offsets[0] != 0 or np.any(strokes.offsets[1:] <= strokes.offsets[:-1]):
         raise ValueError("Invalid Grease Pencil stroke bounds")
     changed = strokes.changed(previous)
-    if not changed.any() and len(previous) == n:
+    if buffers is None and not changed.any() and len(previous) == n:
         return previous
     start = 0
     for i in range(n):
         end = int(strokes.offsets[i + 1])
-        if not changed[i]:
+        if changed[i]:
+            # Blender adds default UV and timing layers to existing strokes the
+            # first time a brush uses them. Keep those older strokes mergeable.
+            props = {k: v[i].tolist() for k, v in curves.items()}
+            props = {k: v for k, v in props.items() if v != _DEFAULTS.get(k)}
+            _check_curves(props)
+            used = [k for k in names if k in {"position", "radius", "opacity"}
+                    or points[k][start:end].any()]
+        else:
             strokes.append(previous[i])
-            start = end
-            continue
-        # Blender adds default UV and timing layers to existing strokes the
-        # first time a brush uses them. Keep those older strokes mergeable.
-        props = {k: v[i].tolist() for k, v in curves.items()}
-        props = {k: v for k, v in props.items() if v != _DEFAULTS.get(k)}
-        _check_curves(props)
-        used = [k for k in names if k in {"position", "radius", "opacity"}
-                or points[k][start:end].any()]
-        rows = (values[start:end] if used == names else
-                np.column_stack([points[k][start:end] for k in used]))
-        blob = mesh._pack(rows)
-        if buffers is not None:
-            buffers[blob] = (used, rows)
-        strokes.append([end - start, used, blob, props])
+            strokes.records.append(previous.records[i])
+            _, used, blob, _ = previous.records[i]
+        if changed[i] or buffers is not None:
+            rows = (values[start:end] if used == names else
+                    np.column_stack([points[k][start:end] for k in used]))
+            if changed[i]:
+                blob = mesh._pack(rows)
+                strokes.store(end - start, used, blob, props)
+            if buffers is not None:
+                # The range comes from the current drawing, never the network.
+                buffers[blob] = (used, rows)
         start = end
     return strokes
 
@@ -233,13 +250,14 @@ def capture(data, previous=None, *, _buffers=None):
             raise ValueError("Too many Grease Pencil frames")
         for frame in layer.frames:
             key = f"f:{i}:{frame.frame_number}"
-            old = previous.get(key, {}).get("strokes") if previous else None
+            frame_state = previous.get(key) if isinstance(previous, dict) else None
+            old = frame_state.get("strokes") if isinstance(frame_state, dict) else None
             value = dict(type=frame.keyframe_type,
                          strokes=_capture_strokes(frame.drawing, counts, _buffers, old))
-            if previous is not None and value == previous.get(key):
-                value = previous[key]
+            if _buffers is None and value == frame_state:
+                value = frame_state
             state[key] = value
-    return previous if previous == state else state
+    return previous if _buffers is None and previous == state else state
 
 
 def _decode(strokes, budget, buffers):
@@ -318,10 +336,16 @@ def _plan(state, current, buffers):
         value = state[key]
         if (tag != "f" or not 0 <= i < len(layout) or not -1048574 <= frame <= 1048574
                 or key != f"f:{i}:{frame}" or not isinstance(value, dict)
-                or value.get("type") not in frame_types):
+                or value.keys() != {"type", "strokes"} or value.get("type") not in frame_types):
             raise ValueError("Invalid Grease Pencil keyframe")
         if current["layout"] == layout and value == current.get(key):
             # Charge unchanged, locally validated geometry to global limits.
+            # Numeric equality alone cannot distinguish True from 1.
+            for row in value["strokes"]:
+                if type(row[0]) is not int:
+                    raise ValueError("Invalid Grease Pencil point count")
+                if row[3]:
+                    _check_curves(row[3])
             rows = current[key]["strokes"]
             budget[0] -= len(rows)
             budget[1] -= sum(row[0] for row in rows)
@@ -386,10 +410,10 @@ def _write(drawing, old, new, sizes, attrs):
 def apply(data, state, previous=None):
     """Validate all frames and the local drawing before changing any layers."""
     buffers = {}
-    current = capture(data, _buffers=buffers)
+    current = capture(data, previous, _buffers=buffers)
+    planned = _plan(state, current, buffers)
     if state == current:
         return
-    planned = _plan(state, current, buffers)
     layout = state["layout"]
     layers = data.layers
     if data.animation_data and current["layout"] != layout:
