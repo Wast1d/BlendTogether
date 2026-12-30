@@ -2,16 +2,21 @@
 """Bounded non-blocking TCP transport. The Blender timer is our event loop."""
 
 import errno
+import hashlib
 import ipaddress
 import json
+import re
+import secrets
 import select
 import socket
+import ssl
 import struct
 import time
 
 LIMIT = 64 * 1024 * 1024
 BUDGET = 2 * 1024 * 1024
 HEADER = struct.Struct("!I")
+WOULD_BLOCK = (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError)
 
 
 def encode(message):
@@ -22,11 +27,19 @@ def encode(message):
 
 
 class Channel:
-    def __init__(self, address, port, name, token, version):
-        host = str(ipaddress.IPv4Address(address))
+    def __init__(self, address, port, name, token, version, fingerprint=""):
+        ip = ipaddress.IPv4Address(address)
+        host = str(ip)
+        if not isinstance(fingerprint, str) or (fingerprint and not re.fullmatch(r"[a-f0-9]{64}", fingerprint)):
+            raise ValueError("Invalid room certificate fingerprint")
+        if not ip.is_loopback and not fingerprint:
+            raise ValueError("Network rooms require a TLS certificate fingerprint")
+        self.fingerprint = fingerprint
+        self.handshaking = bool(fingerprint)
         self.buffer = bytearray()
         self.pending = bytearray()
-        self.send(dict(type="hello", protocol=1, name=name, token=token, version=version))
+        self.write_size = 0
+        self.send(dict(type="hello", protocol=2, name=name, token=token, version=version))
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setblocking(False)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -43,21 +56,52 @@ class Channel:
             raise ConnectionError("Outbound queue full")
         self.pending.extend(frame)
 
-    def poll(self):
+    def _connect(self):
+        if time.monotonic() - self.started > 8:
+            raise TimeoutError("Connection or TLS handshake timed out")
         if self.connecting:
             _, writable, failed = select.select([], [self.sock], [self.sock], 0)
             if not writable and not failed:
-                if time.monotonic() - self.started > 8:
-                    raise TimeoutError("Connection timed out")
-                return []
-            self.connecting = False
+                return False
             if failed or self.sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
                 raise ConnectionError("Cannot reach relay. Check IP and port.")
+            if self.fingerprint:
+                # The invitation pins this exact ephemeral certificate in place
+                # of a public CA chain. Never send credentials before matching it.
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                self.sock = context.wrap_socket(self.sock, do_handshake_on_connect=False)
+            self.connecting = False
+        if self.handshaking:
+            try:
+                self.sock.do_handshake()
+            except WOULD_BLOCK:
+                return False
+            der = self.sock.getpeercert(binary_form=True)
+            if not der or not secrets.compare_digest(hashlib.sha256(der).hexdigest(), self.fingerprint):
+                raise ConnectionError("Room certificate mismatch. Ask the host for a fresh invitation.")
+            self.handshaking = False
+        return True
+
+    def poll(self):
+        if self.connecting or self.handshaking:
+            try:
+                if not self._connect():
+                    return []
+            except BaseException:
+                self.close()
+                raise
         if self.pending:
             try:
-                sent = self.sock.send(memoryview(self.pending)[:BUDGET])
+                # OpenSSL requires a retry with the same data and length.
+                if not self.write_size:
+                    self.write_size = min(len(self.pending), BUDGET)
+                sent = self.sock.send(memoryview(self.pending)[:self.write_size])
                 del self.pending[:sent]
-            except BlockingIOError:
+                self.write_size = 0
+            except WOULD_BLOCK:
                 pass
         messages = []
         budget = BUDGET
@@ -76,7 +120,7 @@ class Channel:
                     continue
             try:
                 data = self.sock.recv(min(65536, budget))
-            except BlockingIOError:
+            except WOULD_BLOCK:
                 break
             if not data:
                 if messages:

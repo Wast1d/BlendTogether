@@ -1,23 +1,29 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """One in-memory Blend Together room. Run directly with Python 3.11+.
 
-The token authenticates peers but TCP is unencrypted. Keep the listener on
-loopback, or bind to a private VPN address shared only with trusted artists.
+Plaintext is limited to loopback. For a network room use --tls, then share
+the certificate fingerprint and room token privately with trusted artists.
 """
 
 import argparse
 import asyncio
+import hashlib
+import ipaddress
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import socket
+import ssl
 import struct
+import subprocess
 import sys
+import tempfile
 import threading
 from contextlib import suppress
 
-PROTOCOL = 1
+PROTOCOL = 2
 MAX_FRAME = 64 * 1024 * 1024
 MAX_STATE = MAX_FRAME - 64 * 1024  # reserve room for welcome and peer metadata
 MAX_PEERS = 32
@@ -298,17 +304,66 @@ def watch_parent(loop, stopped):
         loop.call_soon_threadsafe(stopped.set)
 
 
+def openssl_path():
+    # Use absolute PATH entries only. Never search the currently open project.
+    candidates = []
+    if os.name == "nt":
+        root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git"
+        for variant in ("mingw64", "usr"):
+            candidates.append(root / variant / "bin" / "openssl.exe")
+    name = "openssl.exe" if os.name == "nt" else "openssl"
+    for folder in os.get_exec_path():
+        if os.path.isabs(folder):
+            candidates.append(Path(folder) / name)
+    for path in candidates:
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+    raise OSError("TLS hosting requires OpenSSL on PATH or Git for Windows")
+
+
+def tls_identity():
+    """Load a fresh keypair, then remove the private files before listening."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    env = os.environ.copy()
+    env.pop("BLEND_TOGETHER_TOKEN", None)
+    with tempfile.TemporaryDirectory(prefix="blend-together-") as tmp:
+        try:
+            subprocess.run(
+                [str(openssl_path()), "req", "-x509", "-newkey", "rsa:2048",
+                 "-sha256", "-nodes", "-days", "1", "-batch", "-subj", "/CN=BlendTogether",
+                 "-keyout", "private.pem", "-out", "room.pem"],
+                cwd=tmp, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, timeout=15, check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.SubprocessError as exc:
+            raise OSError("OpenSSL could not create the room certificate") from exc
+        cert = Path(tmp) / "room.pem"
+        context.load_cert_chain(cert, Path(tmp) / "private.pem")
+        der = ssl.PEM_cert_to_DER_cert(cert.read_text(encoding="ascii"))
+    return context, hashlib.sha256(der).hexdigest()
+
+
 async def serve(args, token):
     room = Room(token)
     family, kind, _, _, address = socket.getaddrinfo(
         args.bind, args.port, type=socket.SOCK_STREAM
     )[0]
+    options = {}
+    suffix = ""
+    if args.tls:
+        context, fingerprint = tls_identity()
+        options = dict(ssl=context, ssl_handshake_timeout=HELLO_TIMEOUT, ssl_shutdown_timeout=2)
+        suffix = " " + fingerprint
+    elif not ipaddress.ip_address(address[0]).is_loopback:
+        raise OSError("Network rooms require --tls")
     with socket.socket(family, kind) as listener:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         listener.bind(address)
         listener.setblocking(False)
-        async with await asyncio.start_server(room.handle, sock=listener) as server:
+        async with await asyncio.start_server(room.handle, sock=listener, **options) as server:
             stopped = asyncio.Event()
             if args.watch_stdin:
                 threading.Thread(
@@ -316,7 +371,7 @@ async def serve(args, token):
                     daemon=True,
                 ).start()
             host, port, *_ = listener.getsockname()
-            print(f"READY {host}:{port}", flush=True)
+            print(f"READY {host}:{port}{suffix}", flush=True)
             try:
                 await stopped.wait()
             finally:
@@ -331,6 +386,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9045)
+    parser.add_argument("--tls", action="store_true", help="Generate a fresh room certificate with OpenSSL")
     parser.add_argument("--watch-stdin", action="store_true", help="Exit on stdin EOF")
     args = parser.parse_args()
     token = os.environ.get("BLEND_TOGETHER_TOKEN")
