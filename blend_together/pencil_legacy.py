@@ -63,6 +63,12 @@ def _check(cls, fields, values):
                     raise ValueError("Invalid Grease Pencil value")
 
 
+def _check_stroke(data, props):
+    _check(bpy.types.GPencilStroke, _STROKE, props)
+    if not 0 <= props["material_index"] < max(1, len(data.materials)):
+        raise ValueError("Missing Grease Pencil material slot")
+
+
 def _write(item, fields, props):
     current = _read(item, fields)
     for name in fields:
@@ -90,11 +96,13 @@ def capture(data, previous=None):
     if len(data.layers) > _MAX_LAYERS:
         raise ValueError("Too many Grease Pencil layers")
     state = {"layout": list(data.layers.keys()), "settings": _read(data, _DATA)}
+    _check(bpy.types.GreasePencil, _DATA, state["settings"])
     frames = strokes = points = 0
     for i, layer in enumerate(data.layers):
         if layer.mask_layers or layer.parent:
             raise ValueError("Masked or parented Grease Pencil layers stay local")
         state[f"l:{i}"] = _read(layer, _LAYER)
+        _check(bpy.types.GPencilLayer, _LAYER, state[f"l:{i}"])
         frames += len(layer.frames)
         if frames > _MAX_FRAMES:
             raise ValueError("Too many Grease Pencil frames")
@@ -112,7 +120,9 @@ def capture(data, previous=None):
                 buf = np.empty((10, n), dtype="<f4")
                 _channels(line.points, buf, "foreach_get")
                 _check_points(buf)
-                lines.append({"props": _read(line, _STROKE), "count": n, "points": mesh._pack(buf)})
+                props = _read(line, _STROKE)
+                _check_stroke(data, props)
+                lines.append({"props": props, "count": n, "points": mesh._pack(buf)})
             block = {"type": frame.keyframe_type, "strokes": lines}
             state[key] = previous[key] if previous and previous.get(key) == block else block
     return state
@@ -152,9 +162,7 @@ def _validate(data, state):
             if (not isinstance(line, dict) or line.keys() != {"props", "points", "count"}
                     or type(line["count"]) is not int or not 1 <= line["count"] <= _MAX_PER_STROKE):
                 raise ValueError("Invalid Grease Pencil stroke")
-            _check(bpy.types.GPencilStroke, _STROKE, line["props"])
-            if not 0 <= line["props"]["material_index"] < max(1, len(data.materials)):
-                raise ValueError("Missing Grease Pencil material slot")
+            _check_stroke(data, line["props"])
             n = line["count"]
             points += n
             if points > _MAX_POINTS:
@@ -174,13 +182,16 @@ def _draw(frame, block, decoded, old):
     start = 0
     while start < min(len(old), len(lines)) and old[start] == lines[start]:
         start += 1
-    if len(old) > len(lines):
-        for stroke in list(frame.strokes)[start:start + len(old) - len(lines)]:
+    removed = max(0, len(old) - len(lines))
+    if removed:
+        for stroke in list(frame.strokes)[start:start + removed]:
             frame.strokes.remove(stroke)
     existing = list(frame.strokes)
     selected = [s.select for s in existing]
     for i in range(start, len(lines)):
         line = lines[i]
+        if i < len(existing) and line == old[i + removed]:
+            continue
         if i < len(existing) and len(existing[i].points) > line["count"]:
             for stroke in existing[i:]:
                 frame.strokes.remove(stroke)
@@ -213,6 +224,14 @@ def apply(data, state, previous=None):
     layers = data.layers
     active = layers.active.info if layers.active else None
     by_name = {n: i for i, n in enumerate(current["layout"])}
+    # Handle a rename without destroying lock flags, selection or timing data.
+    # A name retained elsewhere is a reorder, so leave that layer untouched.
+    for i, (old, new) in enumerate(zip(current["layout"], names)):
+        if old not in names and new not in by_name:
+            layers[old].info = new
+            by_name[new] = i
+            if active == old:
+                active = new
     for layer in list(layers):
         if layer.info not in names:
             layers.remove(layer)

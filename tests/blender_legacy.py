@@ -117,6 +117,10 @@ def test_drawings():
     assert target.mode == "PAINT_GPENCIL"
     bpy.ops.object.mode_set(mode="OBJECT")
 
+    t.layers.active.lock = True
+    layer.info = "New Ink"
+    copy(d, t)
+    assert t.layers.active.info == layer.info and t.layers.active.lock and t.layers.active.select
     d.layers.move(layer2, "DOWN")
     layer2.info = "New name"
     layer.frames.remove(later)
