@@ -14,6 +14,8 @@ import zlib
 import bpy
 import numpy as np
 
+from . import shapes
+
 
 CHUNK = 256
 _MAX_BYTES = 192 * 1024**2  # Total uncompressed payload per mesh.
@@ -79,6 +81,9 @@ def _unpack(value, limit, exact=True):
 
 
 def is_position(key):
+    if key.startswith("kp:"):
+        parts = key.split(":")
+        return len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit()
     return key.startswith("p:") and key[2:].isdigit()
 
 
@@ -102,7 +107,7 @@ def merge_positions(base, local, remote):
 
 
 def _owners(mesh, owner_index=None):
-    if mesh.is_editmode or mesh.library or not mesh.is_editable or mesh.shape_keys:
+    if mesh.is_editmode or mesh.library or not mesh.is_editable or mesh.override_library:
         raise ValueError("Mesh requires editable base geometry outside Edit Mode")
     owners = (owner_index.get(mesh.session_uid, ()) if owner_index is not None else
               [ob for ob in bpy.data.objects if ob.type == "MESH" and ob.data == mesh])
@@ -205,6 +210,7 @@ def capture(mesh, previous=None, owner_index=None):
             if not np.isfinite(values).all():
                 raise ValueError("Non-finite mesh attribute")
         result["a:" + attr.name] = [domain, kind, _pack(values)]
+    shapes.capture(mesh, result)
     return result
 
 
@@ -295,8 +301,7 @@ def _check_topology_change(mesh, owners):
         raise ValueError("Return to Object Mode to receive topology changes")
     if any(m.type == "MULTIRES" for ob in owners for m in ob.modifiers):
         raise ValueError("Cannot change topology underneath Multires grids")
-    if (mesh.has_custom_normals or len(mesh.skin_vertices)
-            or any(ob.vertex_groups for ob in owners)):
+    if mesh.has_custom_normals or len(mesh.skin_vertices):
         raise ValueError("Topology replacement would discard local mesh data")
     for attr in mesh.attributes:
         if (not attr.is_required and not attr.name.startswith((".select_", ".uv_select_"))
@@ -304,8 +309,7 @@ def _check_topology_change(mesh, owners):
             raise ValueError(f"Topology replacement would discard {attr.name}")
 
 
-def apply(mesh, state, previous=None):
-    """Apply merged state. Optional previous must be a fresh capture of this mesh."""
+def _prepare(mesh, state, previous, skin):
     owners = _owners(mesh)
     topology = state.get("topology")
     if not isinstance(topology, dict):
@@ -314,10 +318,17 @@ def apply(mesh, state, previous=None):
     _topology_bytes(counts)
     current = previous["topology"] if previous is not None else _topology(mesh)
     rebuild = current != topology
+    shape_plan = shapes.prepare(mesh, owners, state, previous, counts[0], rebuild)
+    weights = indices = None
     if rebuild:
         _check_topology_change(mesh, owners)
         previous = None
         indices = _read_indices(topology, counts)
+        if any(o.vertex_groups for o in owners):
+            if len(owners) != 1:
+                raise ValueError("Weighted topology requires a single-user mesh")
+            from . import rig
+            weights = rig.validate_rebuild(owners[0], skin, counts, indices)
     elif _counts(mesh) != counts:
         raise ValueError("Stale mesh snapshot")
     positions = _read_positions(mesh, counts, state, previous)
@@ -339,6 +350,21 @@ def apply(mesh, state, previous=None):
                 raise ValueError("Invalid mesh connectivity")
         finally:
             bpy.data.meshes.remove(probe)
+    return owners, counts, rebuild, indices, positions, attributes, remove, shape_plan, weights
+
+
+def preflight(mesh, state, previous=None, skin=None):
+    """Run all checks before a topology operation can remove a local modifier."""
+    _prepare(mesh, state, previous, skin)
+
+
+def apply(mesh, state, previous=None, skin=None):
+    """Apply merged state. Optional previous must be a fresh capture of this mesh."""
+    (owners, counts, rebuild, indices, positions, attributes,
+     remove, shape_plan, weights) = _prepare(mesh, state, previous, skin)
+    if rebuild:
+        if mesh.shape_keys:
+            owners[0].shape_key_clear()
         mesh.clear_geometry()
         _build(mesh, counts, indices, positions)
     else:
@@ -354,5 +380,9 @@ def apply(mesh, state, previous=None):
             layer = mesh.attributes.new(name=name, type=kind, domain=domain)
         if len(values):
             layer.data.foreach_set(prop, values)
+    if weights is not None:
+        from . import rig
+        rig._apply_weights(owners[0], weights, {})
+    shapes.apply(shape_plan, state)
     mesh.update(calc_edges_loose=rebuild)
     mesh.update_gpu_tag()

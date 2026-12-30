@@ -375,8 +375,9 @@ def capture_skin(obj):
     return state
 
 
-def _weights(obj, state):
-    count = len(obj.data.vertices)
+def _weights(obj, state, count=None):
+    if count is None:
+        count = len(obj.data.vertices)
     names = state["groups"]
     if len(names) > _MAX_BONES or len(set(names)) != len(names):
         raise ValueError("Invalid vertex groups")
@@ -395,6 +396,24 @@ def _weights(obj, state):
                       or not np.isfinite(weights).all() or weights.min() < 0 or weights.max() > 1)):
             raise ValueError("Invalid skin weights")
         yield name, locked, raw
+
+
+def validate_rebuild(obj, state, counts, indices):
+    """Check the entire weighted replacement against incoming connectivity."""
+    _guard(obj, "MESH")
+    if obj.mode != "OBJECT" or not isinstance(state, dict):
+        raise ValueError("Topology changes need the complete replacement skin in Object Mode")
+    names = state.get("groups")
+    if (not isinstance(names, list) or not all(isinstance(n, str) for n in names)
+            or not {g.name for g in obj.vertex_groups}.issubset(names)
+            or state.get("layout") != [counts, sha256(indices).hexdigest()]):
+        raise ValueError("Topology changes require matching vertex groups and connectivity")
+    try:
+        weights = list(_weights(obj, state, counts[0]))
+        _check_skin_modifiers(obj, state)
+    except (TypeError, AttributeError, KeyError, IndexError) as exc:
+        raise ValueError("Invalid replacement skin") from exc
+    return weights
 
 
 def _apply_weights(obj, decoded, previous):
@@ -421,6 +440,24 @@ def _apply_weights(obj, decoded, previous):
         groups.active_index = groups[active].index
 
 
+def _check_skin_modifiers(obj, state):
+    mods = state["modifiers"]
+    if not isinstance(mods, list) or len(mods) > 32:
+        raise ValueError("Too many armature modifiers")
+    wanted = set()
+    for spec in mods:
+        name = _name(spec["name"])
+        target = _target(spec["target"])
+        current = obj.modifiers.get(name)
+        if (name in wanted or (current and current.type != "ARMATURE")
+                or (target and target.type != "ARMATURE")
+                or type(spec["index"]) is not int or spec["index"] < 0
+                or not isinstance(spec["props"], dict)):
+            raise ValueError("Invalid armature modifier")
+        wanted.add(name)
+    return mods, wanted
+
+
 def apply_skin(obj, state):
     """Requires Object Mode. Use None for removal of a previously shared skin."""
     _guard(obj, "MESH")
@@ -431,19 +468,7 @@ def apply_skin(obj, state):
     elif state["layout"] != _identity(obj.data):
         raise ValueError("Skin requires identical mesh connectivity")
     decoded = list(_weights(obj, state))
-    mods = state["modifiers"]
-    if len(mods) > 32:
-        raise ValueError("Too many armature modifiers")
-    wanted = set()
-    for spec in mods:
-        name = _name(spec["name"])
-        target = _target(spec["target"])
-        current = obj.modifiers.get(name)
-        if (name in wanted or (current and current.type != "ARMATURE")
-                or (target and target.type != "ARMATURE")
-                or type(spec["index"]) is not int or spec["index"] < 0):
-            raise ValueError("Invalid armature modifier")
-        wanted.add(name)
+    mods, wanted = _check_skin_modifiers(obj, state)
     _apply_weights(obj, decoded, capture_skin(obj) or {})
     for m in list(obj.modifiers):
         if m.type == "ARMATURE" and m.name not in wanted:

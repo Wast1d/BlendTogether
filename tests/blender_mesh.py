@@ -10,8 +10,8 @@ from base64 import b64encode
 import bpy
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "blend_together"))
-import mesh
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from blend_together import mesh
 
 
 def rejected(function, *args):
@@ -106,7 +106,7 @@ def run():
     ob.vertex_groups.new(name="Skin")
     rejected(mesh.apply, source, wire_state)
     ob.shape_key_add(name="Basis")
-    rejected(mesh.capture, source)
+    assert mesh.capture(source)["shape_layout"] == ["Basis"]
     print("Mesh collaboration tests passed")
 
 
