@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+id = "blend_together"
+version = "0.1.0"
+name = "BlendTogether"
+tagline = "Edit objects, shader graphs and sculpted surfaces with your team"
+maintainer = "Wast1d"
+type = "add-on"
+website = "https://github.com/Wast1d/BlendTogether"
+tags = ["3D View", "Mesh", "Material"]
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+network = "Host or join a live editing room on a trusted network"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", "/.git/"]

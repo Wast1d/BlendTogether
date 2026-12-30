@@ -183,12 +183,12 @@ class Room:
         sizes = self.sizes.copy()
         total = self.total
         for topic in drop:
-            string(topic, 128)
+            string(topic, 320)
             state.pop(topic, None)
             total -= sizes.pop(topic, 0)
         # Keep sender order in snapshots, including shader trees.
         for topic in dict.fromkeys((*changes, *remove)):
-            string(topic, 128)
+            string(topic, 320)
             added = changes.get(topic, {})
             removed = remove.get(topic, [])
             if not isinstance(added, dict) or not isinstance(removed, list):
@@ -225,7 +225,7 @@ class Room:
             peer.presence = frame({
                 "type": "presence",
                 "client": peer.id,
-                "object": string(message.get("object"), 128, empty=True),
+                "object": string(message.get("object"), 255, empty=True),
                 "mode": string(message.get("mode"), 32, empty=True),
             })
             self.broadcast(peer.presence, exclude=peer)

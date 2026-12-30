@@ -73,6 +73,7 @@ def run():
     target.vertices[1].co.x = 8
     remote = mesh.capture(target)
     merged = mesh.merge_chunk(state["p:0"], local["p:0"], remote["p:0"])
+    assert mesh.merge_positions(state["p:0"], local["p:0"], remote["p:0"])[1]
     result = state | {"p:0": merged}
     bpy.ops.object.mode_set(mode="SCULPT")
     assert ob.mode == "SCULPT"

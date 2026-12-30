@@ -74,7 +74,7 @@ jobs:
           echo "$RUNNER_TEMP/blender" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/blender/blender" --version
       - name: Validate extension
-        run: blender --factory-startup --offline-mode --command extension validate blend_together
+        run: blender -b --factory-startup --offline-mode --command extension validate blend_together
       - name: Mesh and sculpt
         run: blender -b --factory-startup --online-mode --python-exit-code 1 --python tests/blender_mesh.py
       - name: Shaders

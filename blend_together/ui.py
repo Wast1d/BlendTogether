@@ -1,0 +1,273 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import secrets
+import textwrap
+import time
+import traceback
+
+import bpy
+from bpy.app.handlers import persistent
+from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.types import Operator, Panel, PropertyGroup, WindowManager
+
+from .session import Session, address
+
+active = None
+failure = ""
+redraw_at = 0
+
+
+def tr(en, fr):
+    return fr if bpy.app.translations.locale.startswith("fr") else en
+
+
+def redraw():
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type in {"VIEW_3D", "NODE_EDITOR"}:
+                area.tag_redraw()
+
+
+@persistent
+def stop(*args):
+    global active
+    running, active = active, None
+    if running:
+        running.close()
+
+
+@persistent
+def mark_changes(scene, depsgraph):
+    if not active:
+        return
+    for change in depsgraph.updates:
+        block = change.id
+        if isinstance(block, bpy.types.Mesh):
+            active.adapter.dirty.add(block.name)
+        elif isinstance(block, bpy.types.Object) and block.type == "MESH" and change.is_updated_geometry:
+            active.adapter.dirty.add(block.data.name)
+
+
+def tick():
+    global failure, redraw_at
+    if not active:
+        return None
+    try:
+        active.tick()
+        if time.monotonic() >= redraw_at:
+            redraw()
+            redraw_at = time.monotonic() + 0.4
+        return 0.035
+    except Exception as exc:
+        traceback.print_exc()
+        failure = str(exc) or type(exc).__name__
+        stop()
+        redraw()
+        return None
+
+
+class BT_Settings(PropertyGroup):
+    nickname: StringProperty(name="Name", default="Artist", maxlen=64, options={"SKIP_SAVE"})
+    ip: StringProperty(name="IPv4", default="127.0.0.1", maxlen=15, options={"SKIP_SAVE"})
+    port: IntProperty(name="Port", min=1024, max=65535, default=9045, options={"SKIP_SAVE"})
+    token: StringProperty(name="Token", subtype="PASSWORD", maxlen=128, options={"SKIP_SAVE"})
+    interval: FloatProperty(name="Update interval", subtype="TIME", default=0.2,
+                            min=0.08, max=3, precision=2, options={"SKIP_SAVE"})
+
+
+class BT_OT_connect(Operator):
+    bl_idname = "blend_together.connect"
+    bl_label = "BlendTogether"
+    bl_options = {"INTERNAL"}
+    host: BoolProperty(default=False, options={"SKIP_SAVE"})
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=420)
+
+    def draw(self, context):
+        box = self.layout.column(align=True)
+        box.label(text=tr("Use a saved working copy.", "Travaillez sur une copie sauvegardée."), icon="INFO")
+        box.label(text=tr("Shared edits change local data.", "Les éditions partagées modifient les données locales."))
+        box.label(text=tr("Only invite people you trust. Traffic is unencrypted.",
+                          "Réseau privé entre personnes de confiance. Flux en clair."))
+        if self.host:
+            box.label(text=tr("Host from this scene and generate a new token.",
+                              "Héberger cette scène avec un nouveau jeton."))
+        else:
+            box.label(text=tr("Room state replaces matching data on join.",
+                              "Les données homonymes seront remplacées à la connexion."))
+
+    def execute(self, context):
+        global active, failure
+        if active:
+            return {"CANCELLED"}
+        cfg = context.window_manager.blend_together
+        token = secrets.token_urlsafe(24) if self.host else cfg.token
+        try:
+            active = Session(cfg.ip, cfg.port, cfg.nickname, token, self.host, cfg.interval)
+            if not bpy.app.timers.is_registered(tick):
+                bpy.app.timers.register(tick, first_interval=0.02)
+        except Exception as exc:
+            stop()
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        cfg.token = ""
+        failure = ""
+        return {"FINISHED"}
+
+
+class BT_OT_leave(Operator):
+    bl_idname = "blend_together.leave"
+    bl_label = "Disconnect"
+    bl_options = {"INTERNAL"}
+
+    def invoke(self, context, event):
+        if active and active.host:
+            return context.window_manager.invoke_confirm(
+                self, event, title=tr("End the room for everyone?", "Fermer le salon pour tous ?"),
+                message=tr("Save your copies before leaving.", "Sauvegardez vos copies avant de quitter."))
+        return self.execute(context)
+
+    def execute(self, context):
+        stop()
+        redraw()
+        return {"FINISHED"}
+
+
+class BT_OT_copy(Operator):
+    bl_idname = "blend_together.copy_invite"
+    bl_label = "Copy private invitation"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        if not active:
+            return {"CANCELLED"}
+        context.window_manager.clipboard = f"bt1|{active.ip}|{active.port}|{active.token}"
+        self.report({"INFO"}, tr("Invitation copied. Share privately.", "Invitation copiée. À transmettre en privé."))
+        return {"FINISHED"}
+
+
+class BT_OT_paste(Operator):
+    bl_idname = "blend_together.paste_invite"
+    bl_label = "Paste invitation"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        cfg = context.window_manager.blend_together
+        try:
+            scheme, ip, port, token = context.window_manager.clipboard.strip().split("|", 3)
+            ip, port = address(ip), int(port)
+            if scheme != "bt1" or not 1024 <= port <= 65535 or not 1 <= len(token) <= 128:
+                raise ValueError()
+        except ValueError:
+            self.report({"ERROR"}, tr("Invalid invitation", "Invitation invalide"))
+            return {"CANCELLED"}
+        cfg.ip, cfg.port, cfg.token = ip, port, token
+        return {"FINISHED"}
+
+
+def note(layout, message, icon="INFO"):
+    for i, line in enumerate(textwrap.wrap(message, width=34)):
+        layout.label(text=line, icon=icon if not i else "BLANK1")
+
+
+class BT_Panel:
+    bl_label = "BlendTogether"
+    bl_region_type = "UI"
+    bl_category = "Together"
+
+    def draw(self, context):
+        layout = self.layout
+        cfg = context.window_manager.blend_together
+        if not active:
+            if failure:
+                note(layout.box(), failure, "ERROR")
+            if not bpy.app.online_access:
+                note(layout.box(), tr("Enable Allow Online Access in Preferences > System.",
+                                      "Autorisez l’accès en ligne dans Préférences > Système."))
+            layout.prop(cfg, "nickname", text=tr("Name", "Pseudo"))
+            col = layout.column(align=True)
+            col.prop(cfg, "ip")
+            col.prop(cfg, "port")
+            col.prop(cfg, "interval", text=tr("Interval (s)", "Intervalle (s)"))
+            if cfg.ip.startswith("127."):
+                note(layout, tr("Local only. For a team, enter your VPN IPv4 before hosting.",
+                                "Local uniquement. Pour un groupe, indiquez votre IPv4 VPN avant d’héberger."))
+            host = layout.row()
+            host.enabled = bpy.app.online_access
+            host.scale_y = 1.3
+            host.operator("blend_together.connect", text=tr("Host a room", "Créer un salon"),
+                          icon="NETWORK_DRIVE").host = True
+            join = layout.box()
+            join.operator("blend_together.paste_invite", text=tr("Paste invitation", "Coller l’invitation"),
+                          icon="PASTEDOWN")
+            join.prop(cfg, "token", text=tr("Token", "Jeton"))
+            row = join.row()
+            row.enabled = bool(cfg.token) and bpy.app.online_access
+            row.operator("blend_together.connect", text=tr("Join room", "Rejoindre le salon"),
+                         icon="LINKED").host = False
+            return
+        room = active.replica
+        if room:
+            box = layout.box()
+            syncing = room.waiting is not None or active.inbox or active.deferred
+            label = tr("Syncing", "Synchronisation") if syncing else tr("Connected", "Connecté")
+            box.label(text=f"{label}  ·  r{room.revision}", icon="TIME" if syncing else "CHECKMARK")
+            box.label(text=f"{active.ip}  /  {active.port}")
+            if active.host and room.revision:
+                box.operator("blend_together.copy_invite", text=tr("Copy invitation", "Copier l’invitation"),
+                             icon="COPYDOWN")
+            layout.label(text=tr("Artists", "Artistes") + f"  ({len(active.peers)})", icon="COMMUNITY")
+            people = layout.column(align=True)
+            for uid, name in active.peers.items():
+                if uid == room.client:
+                    people.label(text=name + tr("  (you)", "  (vous)"), icon="USER")
+                else:
+                    obj, mode = active.presence.get(uid, ("", ""))
+                    people.label(text=f"{name}   {obj}   {mode.title()}", icon="USER")
+            if active.deferred:
+                note(layout.box(), tr("Pending changes. Return to Object Mode.",
+                                      "Changements en attente. Revenez en mode Objet."))
+            if room.conflicts:
+                note(layout.box(), tr("Room won concurrent edits on ", "Priorité au salon sur ") +
+                     ", ".join(sorted(room.conflicts)[:3]), "ERROR")
+            problems = {**active.adapter.warnings, **active.adapter.failures}
+            if problems:
+                box = layout.box()
+                box.label(text=tr("Skipped", "Ignorés") + f"  ({len(problems)})", icon="ERROR")
+                for key, reason in list(problems.items())[:3]:
+                    note(box, f"{key} — {reason}")
+        else:
+            layout.label(text=tr("Connecting…", "Connexion…"), icon="TIME")
+        label = tr("End room", "Fermer le salon") if active.host else tr("Leave", "Quitter")
+        layout.operator("blend_together.leave", text=label, icon="UNLINKED")
+
+
+class BT_PT_view(BT_Panel, Panel):
+    bl_space_type = "VIEW_3D"
+
+
+class BT_PT_nodes(BT_Panel, Panel):
+    bl_space_type = "NODE_EDITOR"
+
+
+CLASSES = (BT_Settings, BT_OT_connect, BT_OT_leave, BT_OT_copy, BT_OT_paste, BT_PT_view, BT_PT_nodes)
+
+
+def register():
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
+    WindowManager.blend_together = PointerProperty(type=BT_Settings, options={"SKIP_SAVE"})
+    bpy.app.handlers.load_pre.append(stop)
+    bpy.app.handlers.depsgraph_update_post.append(mark_changes)
+
+
+def unregister():
+    stop()
+    if bpy.app.timers.is_registered(tick):
+        bpy.app.timers.unregister(tick)
+    bpy.app.handlers.depsgraph_update_post.remove(mark_changes)
+    bpy.app.handlers.load_pre.remove(stop)
+    del WindowManager.blend_together
+    for cls in reversed(CLASSES):
+        bpy.utils.unregister_class(cls)

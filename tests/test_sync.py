@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Simulate reordered editing and acknowledgments with no Blender installation."""
+
+import unittest
+
+from blend_together import sync
+
+
+class ReplicaTests(unittest.TestCase):
+    def setUp(self):
+        self.initial = {"material/Stone": {"color": "white", "rough": 1}}
+        self.rep = sync.Replica(dict(client="me", revision=7, state=self.initial), None)
+
+    def test_roundtrip(self):
+        for state in ({}, {"a": {}}, {"material/Stone": {"a": None}}, self.initial):
+            self.assertEqual(sync.updated(self.initial, sync.difference(self.initial, state)), state)
+
+    def test_rebase(self):
+        local = {"material/Stone": {"color": "blue", "rough": 1}}
+        self.rep.observe(self.initial, local)
+        attempt = self.rep.outgoing()
+        self.assertEqual(attempt["base"], 7)
+        self.assertIsNone(self.rep.outgoing())
+        self.rep.receive(dict(type="patch", client="other", revision=8, seq=4,
+                              changes={"material/Stone": {"rough": 0.3}}, remove={}, drop=[]))
+        self.rep.receive(dict(type="retry", seq=attempt["seq"], revision=8))
+        retry = self.rep.outgoing()
+        self.assertEqual(retry["base"], 8)
+        self.assertEqual(retry["changes"], {"material/Stone": {"color": "blue"}})
+        self.assertEqual(self.rep.wanted["material/Stone"], {"color": "blue", "rough": 0.3})
+        self.assertFalse(self.rep.conflicts)
+
+    def test_edit_while_waiting(self):
+        first = {"material/Stone": {"color": "red"}}
+        second = {"material/Stone": {"color": "orange"}}
+        self.rep.observe(self.initial, first)
+        sent = self.rep.outgoing()
+        self.rep.observe(first, second)
+        self.rep.receive(dict(sent, revision=8, client="me"))
+        self.assertEqual(self.rep.server, first)
+        self.assertEqual(self.rep.outgoing()["changes"], second)
+
+    def test_same_field(self):
+        self.rep.observe(self.initial, {"material/Stone": {"color": "red", "rough": 0}})
+        changed = self.rep.receive(dict(type="patch", client="other", revision=8, seq=4,
+                                       changes={"material/Stone": {"color": "blue"}}, remove={}, drop=[]))
+        self.assertEqual(changed, {"material/Stone"})
+        self.assertEqual(self.rep.conflicts, changed)
+        self.assertEqual(self.rep.wanted["material/Stone"], {"color": "blue", "rough": 0})
+
+    def test_topology_is_atomic(self):
+        old = {"topology": 1, "x": 1}
+        new = {"topology": 2, "x": 2}
+        conflicts = set()
+        result = sync.merge("mesh/Stone", old, dict(old, x=3), new, conflicts, None)
+        self.assertEqual(result, new)
+        self.assertEqual(conflicts, {"mesh/Stone"})
+
+    def test_gap(self):
+        with self.assertRaises(ValueError):
+            self.rep.receive(dict(type="patch", revision=10))

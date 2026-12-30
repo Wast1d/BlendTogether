@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Incremental, data-only Shader Editor synchronization.
 
 Nodes are addressed by name, sockets by identifier, and edges by destination.
@@ -21,6 +22,7 @@ _TYPES.update("ShaderNode" + suffix for suffix in """
     BsdfTransparent Bump CameraData Clamp CombineColor CombineHSV CombineRGB
     CombineXYZ Displacement EeveeSpecular Emission FloatCurve Fresnel Gamma Group
     HairInfo Holdout HueSaturation Invert LayerWeight LightFalloff LightPath
+    LightInfo LightEvaluation LightAccumulation RadialTiling Raycast ShadowRaycast
     MapRange Mapping Math Mix MixRGB MixShader NewGeometry Normal NormalMap
     ObjectInfo OutputAOV OutputLight OutputLineStyle OutputMaterial OutputWorld
     ParticleInfo PointInfo RGB RGBCurve RGBToBW SeparateColor SeparateHSV

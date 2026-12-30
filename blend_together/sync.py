@@ -1,0 +1,138 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Optimistic replication. No Blender imports: exercise races with plain Python.
+
+server is the last acknowledged state. wanted includes unpublished local edits.
+A patch in flight is never assumed to have succeeded. Each incoming revision
+is folded into both copies before retrying against the new head.
+"""
+
+MISSING = object()
+
+
+def difference(before, after):
+    changes, remove = {}, {}
+    for topic, new in after.items():
+        old = before.get(topic)
+        if old is None:
+            changes[topic] = new
+        elif new != old:
+            delta = {k: v for k, v in new.items() if old.get(k, MISSING) != v}
+            if delta:
+                changes[topic] = delta
+            deleted = old.keys() - new.keys()
+            if deleted:
+                remove[topic] = sorted(deleted)
+    return dict(changes=changes, remove=remove, drop=sorted(before.keys() - after.keys()))
+
+
+def updated(state, patch):
+    result = state.copy()
+    for topic in patch.get("drop", []):
+        result.pop(topic, None)
+    for topic, keys in patch.get("remove", {}).items():
+        fields = result.get(topic, {}).copy()
+        for key in keys:
+            fields.pop(key, None)
+        result[topic] = fields
+    for topic, fields in patch.get("changes", {}).items():
+        result[topic] = {**result.get(topic, {}), **fields}
+    return result
+
+
+def merge(topic, base, local, remote, conflicts, geometry):
+    if local == base or local == remote:
+        return remote
+    if remote == base:
+        return local
+    # Deletion vs edit, concurrent creations and connectivity changes cannot
+    # be composed field by field. The first accepted version stays visible.
+    is_mesh = topic.startswith("mesh/")
+    if (base is None or local is None or remote is None or
+            (is_mesh and (base.get("topology") != local.get("topology") or
+                          base.get("topology") != remote.get("topology")))):
+        conflicts.add(topic)
+        return remote
+    merged = remote.copy()
+    for key in local.keys() | base.keys():
+        original = base.get(key, MISSING)
+        ours = local.get(key, MISSING)
+        theirs = remote.get(key, MISSING)
+        if ours == original or ours == theirs:
+            continue
+        if original != theirs:
+            if (is_mesh and geometry.is_position(key) and
+                    all(isinstance(v, str) for v in (original, ours, theirs))):
+                merged[key], collision = geometry.merge_positions(original, ours, theirs)
+                if collision:
+                    conflicts.add(topic)
+                continue
+            conflicts.add(topic)
+            continue
+        if ours is MISSING:
+            merged.pop(key, None)
+        else:
+            merged[key] = ours
+    return merged
+
+
+class Replica:
+    def __init__(self, welcome, geometry):
+        self.client = welcome["client"]
+        self.revision = welcome["revision"]
+        self.server = welcome["state"]
+        self.wanted = self.server.copy()
+        self.geometry = geometry
+        self.seq = 0
+        self.waiting = None
+        self.conflicts = set()
+
+    def observe(self, previous, current):
+        # Blender may normalize values or lack a referenced data-block.
+        # Publish only fields that actually changed in the local scene.
+        patch = difference(previous, current)
+        for key in patch["changes"]:
+            if key not in self.wanted:
+                patch["changes"][key] = current[key]
+        # Drop orphaned data from the in-memory room. Only object removals
+        # unlink anything in Blender, and the original data remains recoverable.
+        patch["drop"] = [t for t in patch["drop"] if t in self.wanted]
+        self.wanted = updated(self.wanted, patch)
+
+    def outgoing(self):
+        if self.waiting is not None:
+            return None
+        patch = difference(self.server, self.wanted)
+        if not any(patch.values()):
+            return None
+        self.seq += 1
+        self.waiting = self.seq
+        return dict(type="patch", seq=self.seq, base=self.revision, **patch)
+
+    def receive(self, message):
+        if message["type"] == "retry":
+            if message["seq"] != self.waiting or message["revision"] != self.revision:
+                raise ValueError("Unexpected retry")
+            self.waiting = None
+            return set()
+        if message["type"] != "patch" or message["revision"] != self.revision + 1:
+            raise ValueError("Revision gap. Rejoin to resynchronize.")
+        before = self.server
+        self.server = updated(before, message)
+        self.revision += 1
+        if message["client"] == self.client:
+            if self.waiting != message["seq"]:
+                raise ValueError("Unexpected acknowledgement")
+            self.waiting = None
+            return set()
+        changed = set()
+        for key in set(message["changes"]) | set(message["remove"]) | set(message["drop"]):
+            local = self.wanted.get(key)
+            final = merge(key, before.get(key), local, self.server.get(key),
+                          self.conflicts, self.geometry)
+            if final != local:
+                changed.add(key)
+                if final is None:
+                    self.wanted.pop(key, None)
+                else:
+                    self.wanted[key] = final
+        return changed

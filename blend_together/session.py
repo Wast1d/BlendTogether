@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Drive Blender from a timer and optionally supervise an isolated relay."""
+
+import ipaddress
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+import bpy
+
+from . import mesh, scene, sync, wire
+
+
+def address(value):
+    ip = ipaddress.IPv4Address(value.strip())
+    if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+        raise ValueError("Choose a specific loopback, LAN or VPN IPv4 address")
+    if not (ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10")):
+        raise ValueError("Direct public IPs are disabled. Use a private VPN.")
+    return str(ip)
+
+
+class Host:
+    def __init__(self, ip, port, token):
+        self.log = tempfile.TemporaryFile()
+        try:
+            self.process = subprocess.Popen(
+                [sys.executable, "-I", "-u", str(Path(__file__).with_name("relay.py")),
+                 "--bind", ip, "--port", str(port), "--watch-stdin"],
+                stdout=self.log, stderr=subprocess.STDOUT, stdin=subprocess.PIPE,
+                env={**os.environ, "BLEND_TOGETHER_TOKEN": token},
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except BaseException:
+            self.log.close()
+            raise
+
+    def ready(self):
+        exited = self.process.poll() is not None
+        # The child shares this file offset. Never seek before it writes READY.
+        if not exited and os.fstat(self.log.fileno()).st_size == 0:
+            return False
+        self.log.seek(0)
+        line = self.log.read(65536).decode(errors="replace").strip()
+        if exited:
+            raise ConnectionError(line or "Relay failed to start")
+        return any(s.startswith("READY ") for s in line.splitlines())
+
+    def close(self):
+        self.process.stdin.close()
+        try:
+            self.process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.process.terminate()
+            self.process.wait(timeout=2)
+        finally:
+            self.log.close()
+
+
+class Session:
+    def __init__(self, ip, port, name, token, host=False, interval=0.2):
+        if not bpy.app.online_access:
+            raise RuntimeError("Enable Allow Online Access in Preferences > System")
+        if bpy.context.mode != "OBJECT":
+            raise RuntimeError("Start a session in Object Mode")
+        if not name.strip() or not token.strip():
+            raise ValueError("Enter a display name and room token")
+        self.ip, self.port, self.name, self.token = address(ip), port, name.strip(), token
+        self.adapter = scene.Scene(bpy.context.scene)
+        self.interval = interval
+        self.started = time.monotonic()
+        self.next_capture = self.next_full = 0
+        self.last_presence = None
+        self.presence = {}
+        self.peers = {}
+        self.replica = None
+        self.observed = {}
+        self.inbox = []
+        self.backlog = 0
+        self.link = None
+        self.deferred = {}
+        self.host = Host(self.ip, port, token) if host else None
+
+    def close(self):
+        if self.link:
+            self.link.close()
+        if self.host:
+            self.host.close()
+        self.token = ""
+
+    def process(self, messages, now):
+        touched = set()
+        # Read before applying incoming updates, including edits made while waiting
+        # for an acknowledgement. Never echo Blender's own value normalization.
+        full = now >= self.next_full
+        if self.replica:
+            for msg in messages:
+                if msg["type"] == "patch":
+                    for topic in msg["changes"].keys() | msg["remove"].keys():
+                        if topic.startswith("mesh/"):
+                            self.adapter.dirty.add(topic[5:])
+            self.adapter.dirty.update(k[5:] for k in self.deferred if k.startswith("mesh/"))
+            current = self.adapter.capture(self.observed, full=full)
+            for key, base in list(self.deferred.items()):
+                if self.busy(key):
+                    continue
+                del self.deferred[key]
+                final = sync.merge(key, base, current.get(key), self.replica.wanted.get(key),
+                                   self.replica.conflicts, mesh)
+                if final is None:
+                    self.replica.wanted.pop(key, None)
+                else:
+                    self.replica.wanted[key] = final
+                touched.add(key)
+                if key in current:
+                    self.observed[key] = current[key]
+                else:
+                    self.observed.pop(key, None)
+            old = {k: v for k, v in self.observed.items() if k not in self.deferred}
+            new = {k: v for k, v in current.items() if k not in self.deferred}
+            self.replica.observe(old, new)
+            self.observed = current
+        for msg in messages:
+            kind = msg["type"]
+            if kind == "welcome":
+                if self.replica:
+                    raise ValueError("Duplicate welcome")
+                self.replica = sync.Replica(msg, mesh)
+                self.peers = msg["peers"]
+                self.observed = self.adapter.capture({}, full=True)
+                if msg["revision"] == 0:
+                    self.replica.observe({}, self.observed)
+                else:
+                    touched.update(self.replica.server)
+            elif kind in ("retry", "patch"):
+                touched.update(self.replica.receive(msg))
+        if not self.replica:
+            return
+        for key in list(touched):
+            if self.busy(key):
+                self.deferred.setdefault(key, self.observed.get(key))
+                touched.remove(key)
+        if touched:
+            self.adapter.apply(self.replica.wanted, touched, self.observed)
+            for key in touched:
+                if key.startswith(("mesh/", "slots/")):
+                    self.adapter.dirty.add(key.partition("/")[2])
+            self.observed = self.adapter.capture(self.observed)
+        if not self.link.pending:
+            patch = self.replica.outgoing()
+            if patch:
+                self.link.send(patch)
+        self.next_capture = now + self.interval
+        if full:
+            self.next_full = now + 3
+
+    def busy(self, key):
+        kind, _, name = key.partition("/")
+        if kind in ("slots", "mesh"):
+            data = bpy.data.meshes.get(name)
+            if data and data.is_editmode:
+                return True
+            if data and kind == "mesh" and self.replica.wanted.get(key, {}).get("topology") != (
+                    self.observed.get(key, {}).get("topology")):
+                return any(o.data == data and o.mode != "OBJECT" for o in bpy.data.objects)
+        if kind == "object":
+            for obj in bpy.context.scene.objects:
+                if self.adapter.ids.get(obj.session_uid) == name and obj.mode != "OBJECT":
+                    return True
+        return False
+
+    def tick(self):
+        now = time.monotonic()
+        if not bpy.app.online_access:
+            raise RuntimeError("Online access disabled")
+        self.adapter.scene()
+        if not self.replica and now - self.started > 35:
+            stage = "starting the relay" if not self.link else "waiting for room data"
+            raise TimeoutError(f"Timed out {stage}")
+        if not self.link:
+            if self.host and not self.host.ready():
+                return
+            version = ".".join(map(str, bpy.app.version[:2]))
+            self.link = wire.Channel(self.ip, self.port, self.name, self.token, version)
+        for msg in self.link.poll():
+            kind = msg["type"]
+            if kind == "error":
+                raise ConnectionError(msg["message"])
+            if kind == "peers":
+                self.peers = msg["peers"]
+                self.presence = {k: v for k, v in self.presence.items() if k in self.peers}
+            elif kind == "presence":
+                self.presence[msg["client"]] = (msg["object"], msg["mode"])
+            elif kind in ("welcome", "retry", "patch"):
+                self.inbox.append(msg)
+                self.backlog += len(wire.encode(msg))
+                if self.backlog > 128 * 1024**2:
+                    raise ConnectionError("Too many pending changes. Rejoin to refresh.")
+            else:
+                raise ValueError("Unknown relay message")
+        if self.replica and not self.link.pending:
+            obj = bpy.context.view_layer.objects.active
+            current = (obj.name if obj else "", obj.mode if obj else "OBJECT")
+            if current != self.last_presence:
+                self.link.send(dict(type="presence", object=current[0], mode=current[1]))
+                self.last_presence = current
+        wm = bpy.context.window_manager
+        if wm.is_interface_locked or bpy.app.is_job_running("RENDER"):
+            return
+        # Avoid invalidating active strokes, transform operators or node drags.
+        # Other add-ons may keep a passive modal operator running indefinitely.
+        editing = ("SCULPT_OT_", "TRANSFORM_OT_", "MESH_OT_", "OBJECT_OT_", "PAINT_OT_",
+                   "NODE_OT_", "CURVE_OT_", "UV_OT_", "VIEW3D_OT_edit_mesh")
+        if any(op.bl_idname.startswith(editing) for window in wm.windows
+               for op in window.modal_operators):
+            return
+        if self.inbox or (self.replica and now >= self.next_capture):
+            self.process(self.inbox, now)
+            self.inbox.clear()
+            self.backlog = 0

@@ -28,6 +28,7 @@ _STANDARD = {
     "material_index": ("FACE", "INT"),
     "sharp_face": ("FACE", "BOOLEAN"),
     "sharp_edge": ("EDGE", "BOOLEAN"),
+    ".uv_seam": ("EDGE", "BOOLEAN"),  # Blender 4.2
     "uv_seam": ("EDGE", "BOOLEAN"),
     "crease_edge": ("EDGE", "FLOAT"),
     "crease_vert": ("POINT", "FLOAT"),
@@ -82,16 +83,22 @@ def is_position(key):
 
 
 def merge_chunk(base, local, remote):
+    return merge_positions(base, local, remote)[0]
+
+
+def merge_positions(base, local, remote):
     """Keep local edits to vertices untouched by the server, including all XYZ."""
     if None in (base, local, remote):
-        return remote
+        return remote, True
     blocks = [_unpack(v, CHUNK * 12, exact=False) for v in (base, local, remote)]
     if len(set(map(len, blocks))) != 1 or len(blocks[0]) % 12:
-        return remote
+        return remote, True
     a, b, c = (np.frombuffer(raw, "<f4").reshape(-1, 3) for raw in blocks)
     if not all(np.isfinite(v).all() for v in (a, b, c)):
         raise ValueError("Non-finite mesh positions")
-    return _pack(np.where((c != a).any(axis=1, keepdims=True), c, b))
+    changed = (c != a).any(axis=1)
+    overlap = changed & (a != b).any(axis=1) & (b != c).any(axis=1)
+    return _pack(np.where(changed[:, None], c, b)), bool(overlap.any())
 
 
 def _owners(mesh):
