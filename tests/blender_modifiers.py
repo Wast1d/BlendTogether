@@ -144,12 +144,26 @@ def mixed_stack(obj):
     apply_modifiers(obj, stack)
     assert capture_modifiers(obj) == stack
     assert bevel.width == 0.125
+    # A peer without our local modifiers can reorder its own shared entries.
+    smooth = {"name": "Smooth", "kind": "SMOOTH", "props": {}}
+    apply_modifiers(obj, [stack[3], smooth, stack[0]])
+    assert list(obj.modifiers.keys()) == ["Edges", "Armature", "To length", "Smooth", "Coat"]
     reject(obj, [{"name": rig.name, "kind": "BEVEL", "props": {}}])
     reject(obj, [{"name": "Too many", "kind": "ARRAY", "props": {"count": 100000}}])
     reject(obj, [{"name": "Bad", "kind": "MIRROR", "props": {"use_axis": [True]}}])
     apply_modifiers(obj, [])
     assert list(obj.modifiers) == [rig, array]
     assert rig.use_deform_preserve_volume and array.fit_length == 1.5
+    obj.modifiers.clear()
+
+
+def compatible_solver(obj):
+    mod = obj.modifiers.new("Cut", "BOOLEAN")
+    state = wire(capture_modifiers(obj))
+    for alias in ("FAST", "FLOAT"):
+        state[0]["props"]["solver"] = alias
+        apply_modifiers(obj, state)
+        assert mod.solver in {"FLOAT", "FAST"}
     obj.modifiers.clear()
 
 
@@ -184,5 +198,6 @@ def node_inputs(obj):
 cube = bpy.data.objects["Cube"]
 deform(cube, families(cube))
 mixed_stack(cube)
+compatible_solver(cube)
 node_inputs(cube)
 print(f"Passed {len(MODIFIERS)} modifier families, evaluated Lattice, mixed stack and Geometry Nodes inputs")

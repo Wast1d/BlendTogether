@@ -191,6 +191,11 @@ def _validated(obj, kind, key, value, prop):
     if prop.type == "POINTER":
         return _reference(obj, kind, key, prop.fixed_type.identifier, value)
     if prop.type == "ENUM":
+        # The floating-point Boolean solver was renamed after Blender 4.2.
+        if kind == "BOOLEAN" and key == "solver" and value in ("FAST", "FLOAT"):
+            return "FLOAT" if "FLOAT" in prop.enum_items else "FAST"
+        if key == "falloff_type" and value == "CURVE":
+            raise ValueError("Custom falloff curves are local")
         if prop.is_enum_flag:
             if not isinstance(value, list) or not all(isinstance(v, str) and v in prop.enum_items for v in value):
                 raise ValueError(f"Invalid modifier flags for {key}")
@@ -289,17 +294,17 @@ def apply_modifiers(obj, stack):
     for index, m in enumerate(obj.modifiers):
         if m.name not in wanted:
             order.insert(index, m.name)
-    for index, name in enumerate(order):
-        if name not in wanted:
-            continue
-        kind, params = wanted[name]
+    for name, (kind, params) in wanted.items():
         m = obj.modifiers.get(name) or obj.modifiers.new(name, kind)
         if params is not None:
             for k, value in params.items():
                 if _plain(getattr(m, k)) != _plain(value):
                     setattr(m, k, value)
-        if obj.modifiers.find(name) != index:
-            obj.modifiers.move(obj.modifiers.find(name), index)
+    # Even absent local anchors may have shifted as their neighbours moved.
+    for index, name in enumerate(order):
+        old = obj.modifiers.find(name)
+        if old != index:
+            obj.modifiers.move(old, index)
     for m, key, entry, value in nodes:
         if entry is not None:
             entry.value = value
