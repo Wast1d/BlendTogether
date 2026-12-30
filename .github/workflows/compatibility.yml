@@ -84,11 +84,13 @@ jobs:
         run: blender -b --factory-startup --online-mode --python-exit-code 1 --python tests/blender_scene.py
       - name: Native sculpting, scene tools, rigging, textures and animation
         run: |
-          for test in sculpt brush tools rig textures animation lattice modifiers curves editmesh updates views cursor legacy pencil; do
+          for test in sculpt brush tools rig textures animation lattice modifiers curves editmesh updates views cursor legacy pencil collaboration shapes nodegroups physics; do
             blender -b --factory-startup --online-mode --python-exit-code 1 --python "tests/blender_$test.py"
           done
       - name: Two simultaneous Blender clients
         run: |
-          for peer in blender_peer.py blender_advanced.py blender_surface_peer.py blender_motion_peer.py blender_modeling_peer.py blender_presence_peer.py blender_ink_peer.py; do
+          for peer in blender_peer.py blender_advanced.py blender_surface_peer.py blender_motion_peer.py blender_modeling_peer.py blender_presence_peer.py blender_ink_peer.py blender_shared_peer.py blender_pipeline_peer.py; do
             python tests/duet.py "$RUNNER_TEMP/blender/blender" "$peer"
           done
+      - name: Simultaneous joins, reconnects and concurrent editing
+        run: python tests/ensemble.py "$RUNNER_TEMP/blender/blender"

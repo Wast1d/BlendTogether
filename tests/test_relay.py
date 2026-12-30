@@ -20,7 +20,7 @@ import relay
 sys.path.pop(0)
 
 TOKEN = "room token for tests"
-HELLO = dict(type="hello", protocol=2, token=TOKEN, version="4.5", name="Léa")
+HELLO = dict(type="hello", protocol=3, token=TOKEN, version="4.5", name="Léa")
 
 
 class Client:
@@ -56,6 +56,20 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         welcome = await client.expect("welcome")
         self.assertEqual((await client.expect("peers"))["peers"], welcome["peers"])
         return client, welcome
+
+    async def test_first_artist_seeds_and_expired_cursor_is_not_replayed(self):
+        a, host = await self.join()
+        self.assertTrue(host["seed"])
+        a.send(type="presence", object="Cube", mode="OBJECT", visual={"point": [0, 0, 1], "hit": True})
+        async with asyncio.timeout(3):
+            while not self.room.peers[host["client"]].presence:
+                await asyncio.sleep(0.01)
+        self.room.peers[host["client"]].presence_at -= 9
+        b, guest = await self.join(name="Alex")
+        self.assertFalse(guest["seed"])
+        self.assertEqual(guest["room"], host["room"])
+        a.send(type="patch", seq=1, base=0, changes={"x": {"value": 1}})
+        await b.expect("patch")
 
     async def asyncTearDown(self):
         self.server.close()

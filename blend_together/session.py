@@ -6,13 +6,18 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 
 import bpy
 
 from . import mesh, scene, sync, wire
 from .relay import check_visual, ProtocolError
+
+
+# Recover identities only in the same live Blender scene and relay instance.
+# The cache contains no credentials, scene contents or user properties.
+_REJOIN = {}
 
 
 def address(value, fingerprint=""):
@@ -28,30 +33,40 @@ def address(value, fingerprint=""):
 
 class Host:
     def __init__(self, ip, port, token, tls=False):
-        self.log = tempfile.TemporaryFile()
         self.fingerprint = ""
         self.tls = tls or not ipaddress.ip_address(ip).is_loopback
+        self.status = b""
+        self.process = subprocess.Popen(
+            [sys.executable, "-I", "-u", str(Path(__file__).with_name("relay.py")),
+             "--bind", ip, "--port", str(port), "--watch-stdin", *(["--tls"] if self.tls else [])],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE,
+            env={**os.environ, "BLEND_TOGETHER_TOKEN": token},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        # Drain the child pipe without blocking the main thread. The reader
+        # never accesses Blender, even on shutdown. No shared log file to lock.
+        self.reader = threading.Thread(target=self._read_status, daemon=True)
         try:
-            self.process = subprocess.Popen(
-                [sys.executable, "-I", "-u", str(Path(__file__).with_name("relay.py")),
-                 "--bind", ip, "--port", str(port), "--watch-stdin", *(["--tls"] if self.tls else [])],
-                stdout=self.log, stderr=subprocess.STDOUT, stdin=subprocess.PIPE,
-                env={**os.environ, "BLEND_TOGETHER_TOKEN": token},
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.reader.start()
         except BaseException:
-            self.log.close()
+            self.process.stdin.close()
+            self.process.terminate()
+            self.process.wait()
+            self.process.stdout.close()
             raise
 
+    def _read_status(self):
+        started = False
+        with self.process.stdout as pipe:
+            while line := pipe.readline(4096):
+                if not started:
+                    self.status = (self.status + line)[-65536:]
+                    started = line.startswith(b"READY ")
+
     def ready(self):
-        exited = self.process.poll() is not None
-        # The child shares this file offset. Never seek before it writes READY.
-        if not exited and os.fstat(self.log.fileno()).st_size == 0:
-            return False
-        self.log.seek(0)
-        line = self.log.read(65536).decode(errors="replace").strip()
-        if exited:
-            raise ConnectionError(line or "Relay failed to start")
-        for status in line.splitlines():
+        if self.process.poll() is not None:
+            self.reader.join(timeout=0.1)
+            raise ConnectionError(self.status.decode(errors="replace").strip() or "Relay failed to start")
+        for status in self.status.decode(errors="replace").splitlines():
             if status.startswith("READY "):
                 parts = status.split()
                 if self.tls:
@@ -69,12 +84,13 @@ class Host:
             self.process.terminate()
             self.process.wait(timeout=2)
         finally:
-            self.log.close()
+            self.reader.join(timeout=1)
 
 
 class Session:
     def __init__(self, ip, port, name, token, host=False, interval=0.04,
-                 share_textures=False, fingerprint="", tls=False):
+                 share_textures=False, fingerprint="", tls=False, *, share_render=False,
+                 share_timeline=False, share_notes=False):
         if not bpy.app.online_access:
             raise RuntimeError("Enable Allow Online Access in Preferences > System")
         if bpy.context.mode != "OBJECT":
@@ -83,7 +99,10 @@ class Session:
             raise ValueError("Enter a display name and room token")
         self.fingerprint = "" if host else fingerprint
         self.ip, self.port, self.name, self.token = address(ip, self.fingerprint), port, name.strip(), token
-        self.adapter = scene.Scene(bpy.context.scene, share_textures)
+        self.adapter = scene.Scene(bpy.context.scene, share_textures, share_render=share_render,
+                                   share_timeline=share_timeline, share_notes=share_notes)
+        self.room_key = None
+        self.awaiting_seed = False
         self.last_frame = bpy.context.scene.frame_current_final
         self.interval = interval
         self.started = time.monotonic()
@@ -109,6 +128,12 @@ class Session:
         self.host = Host(self.ip, port, token, tls) if host else None
 
     def close(self):
+        if self.room_key and self.replica and self.replica.revision:
+            _REJOIN[self.room_key] = (
+                self.adapter.ids.copy(), self.adapter.unlinked.copy(),
+                {k for k in self.replica.server if k.startswith("object/")})
+            if len(_REJOIN) > 8:
+                del _REJOIN[next(iter(_REJOIN))]
         if self.tracker:
             self.tracker.close()
             self.tracker = None
@@ -125,6 +150,7 @@ class Session:
                 all(m["type"] == "retry" or (m["type"] == "patch" and
                     m["client"] == self.replica.client) for m in messages)):
             for msg in messages:
+                self.acknowledge_physics(msg)
                 self.replica.receive(msg)
             self.publish()
             return
@@ -132,7 +158,12 @@ class Session:
         # Read before applying incoming updates. Only sample motion during a
         # transform, then reconcile any remote edits after confirm or cancel.
         full = not dragging and now >= self.next_full
-        if self.replica:
+        if self.replica and self.awaiting_seed:
+            if not any(m["type"] == "patch" for m in messages):
+                self.next_capture = now + self.interval
+                return
+            self.awaiting_seed = False
+        elif self.replica:
             motion = set()
             for msg in messages:
                 if msg["type"] != "patch" or msg["client"] == self.replica.client:
@@ -154,15 +185,42 @@ class Session:
                 self.adapter.dirty.update(k[5:] for k in self.deferred if k.startswith("mesh/"))
                 self.adapter.refresh.update(self.deferred)
                 current = self.adapter.capture(self.observed, full=full, topics=motion,
-                                               force=force or frame != self.last_frame)
+                                               force=force or (frame != self.last_frame and
+                                                               any(k.startswith("anim/") for k in self.observed)))
             # Timeline evaluation isn't a new edit to every animated transform.
             if frame != self.last_frame:
                 for key in current:
                     if key.startswith("anim/"):
                         _, domain, name = key.split("/", 2)
+                        if domain == "keys":
+                            key_mesh = "mesh/" + current.get("object/" + name, {}).get("data", "")
+                            if key_mesh in self.observed and key_mesh in current:
+                                evaluated = {k: v for k, v in current[key_mesh].items()
+                                             if k.startswith("shape_value:") or k == "shape_settings"}
+                                self.observed[key_mesh] = {**self.observed[key_mesh], **evaluated}
                         for section in (domain.removesuffix("_tree"), "rig" if domain == "object" else ""):
                             target = section + "/" + name
-                            if target in current and target in self.observed:
+                            if target not in current or target not in self.observed:
+                                continue
+                            if section == "object":
+                                # A frame change can coincide with a rename, new modifier
+                                # or an edit on a different axis of the animated object.
+                                old = self.observed[target].copy()
+                                for curve in current[key]:
+                                    index, _, path = curve.partition(":")
+                                    if path.startswith("constraints["):
+                                        path = "constraints"
+                                    if path not in current[target] or path not in old:
+                                        continue
+                                    value = current[target][path]
+                                    if isinstance(value, list) and path != "constraints":
+                                        axes = old[path].copy()
+                                        axes[int(index)] = value[int(index)]
+                                        old[path] = axes
+                                    else:
+                                        old[path] = value
+                                self.observed[target] = old
+                            else:
                                 self.observed[target] = current[target]
                 self.last_frame = frame
             for key, base in list(self.deferred.items()):
@@ -195,13 +253,25 @@ class Session:
                 if self.replica:
                     raise ValueError("Duplicate welcome")
                 self.replica = sync.Replica(msg, mesh)
-                self.peers = msg["peers"]
+                if not self.peers:
+                    self.peers = msg["peers"]
+                if msg.get("room"):
+                    self.room_key = (self.adapter.uid, msg["room"])
+                    saved = _REJOIN.pop(self.room_key, None)
+                    if saved and msg["revision"]:
+                        self.adapter.ids, self.adapter.unlinked, managed = saved
+                        self.adapter.used_ids.update(self.adapter.ids.values())
+                        touched.update(managed - self.replica.server.keys())
                 self.observed = self.adapter.capture({}, full=True)
                 if msg["revision"] == 0:
-                    self.replica.observe({}, self.observed)
+                    self.awaiting_seed = not msg.get("seed", True)
+                    if not self.awaiting_seed:
+                        self.replica.observe({}, self.observed)
                 else:
                     touched.update(self.replica.server)
             elif kind in ("retry", "patch"):
+                self.awaiting_seed = False
+                self.acknowledge_physics(msg)
                 touched.update(self.replica.receive(msg))
         if not self.replica:
             return
@@ -218,10 +288,23 @@ class Session:
                 if key.startswith(("mesh/", "slots/")):
                     self.adapter.dirty.add(key.partition("/")[2])
             self.observed = self.adapter.capture(self.observed)
+            self.last_frame = bpy.context.scene.frame_current_final
         self.publish()
         self.next_capture = now + self.interval
         if full:
             self.next_full = now + 3
+
+    def acknowledge_physics(self, msg):
+        if msg["type"] != "patch" or msg["client"] != self.replica.client:
+            return
+        for topic, fields in msg["changes"].items():
+            if topic.startswith("physics/"):
+                managed = self.adapter.managed_physics.setdefault(topic[8:], set())
+                managed.update(k for k, v in fields.items() if v)
+                managed.difference_update(msg["remove"].get(topic, []))
+        for topic in msg["drop"]:
+            if topic.startswith("physics/"):
+                self.adapter.managed_physics.pop(topic[8:], None)
 
     def publish(self):
         if not self.link.pending:
@@ -247,7 +330,7 @@ class Session:
             if data and kind == "mesh" and self.replica.wanted.get(key, {}).get("topology") != (
                     self.observed.get(key, {}).get("topology")):
                 return any(o.data == data and o.mode != "OBJECT" for o in bpy.data.objects)
-        if kind in {"rig", "skin", "multires"}:
+        if kind in {"rig", "skin", "multires", "physics"}:
             if kind == "multires" and bpy.context.mode != "OBJECT":
                 return True
             if kind == "rig" and bpy.context.mode != "OBJECT":
@@ -286,7 +369,7 @@ class Session:
         obj = bpy.context.view_layer.objects.active
         current = (obj.name if obj else "", obj.mode if obj else "OBJECT")
         # A single replaceable sample, independent of edits and acknowledgements.
-        if current == self.last_presence and (now < self.next_visual or
+        if current == self.last_presence and (self.visual or not self.last_visual) and (now < self.next_visual or
                 (self.visual == self.last_visual and (not self.visual or now < self.heartbeat))):
             return
         try:
@@ -304,6 +387,8 @@ class Session:
         if not bpy.app.online_access:
             raise RuntimeError("Online access disabled")
         self.adapter.scene()
+        if self.awaiting_seed and now - self.started > 35:
+            raise TimeoutError("The first artist did not send the scene. Rejoin to retry.")
         if not self.replica and now - self.started > 35:
             stage = "starting the relay" if not self.link else "waiting for room data"
             raise TimeoutError(f"Timed out {stage}")
@@ -337,10 +422,13 @@ class Session:
         for uid, seen in list(self.visual_at.items()):
             if (self.replica and uid not in self.peers) or now - seen > 8:
                 self.receive_visual(uid, {}, now)
+        wm = bpy.context.window_manager
+        paused = wm.is_interface_locked or bpy.app.is_job_running("RENDER")
+        if paused:
+            self.visual = {}
         if self.replica and not self.link.pending:
             self.send_presence(now)
-        wm = bpy.context.window_manager
-        if wm.is_interface_locked or bpy.app.is_job_running("RENDER"):
+        if paused:
             return
         dragging, blocked = self.modal_state(wm)
         if blocked or (dragging and not self.replica):

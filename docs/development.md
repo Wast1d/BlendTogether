@@ -7,7 +7,7 @@ Use a stock Blender 4.2+ executable with its bundled Python and NumPy. Standalon
 ```sh
 blender -b --factory-startup --offline-mode --command extension validate blend_together
 blender -b --factory-startup --offline-mode --command extension build --source-dir blend_together --output-dir .
-blender -b --factory-startup --offline-mode --command extension validate blend_together-0.4.0.zip
+blender -b --factory-startup --offline-mode --command extension validate blend_together-0.5.0.zip
 ```
 
 The archive is the installable artifact. GitHub source archives include the full project and have a different layout.
@@ -26,13 +26,20 @@ python tests/duet.py blender blender_motion_peer.py
 python tests/duet.py blender blender_modeling_peer.py
 python tests/duet.py blender blender_presence_peer.py
 python tests/duet.py blender blender_ink_peer.py
+python tests/duet.py blender blender_shared_peer.py
+python tests/duet.py blender blender_pipeline_peer.py
+python tests/ensemble.py blender
 ```
 
-Also run the same headless command for blender_animation.py, blender_rig.py, blender_tools.py, blender_textures.py, blender_sculpt.py, blender_brush.py, blender_lattice.py, blender_modifiers.py, blender_curves.py, blender_editmesh.py blender_updates.py, blender_views.py, blender_cursor.py and the appropriate drawing test (blender_legacy.py on 4.2 or blender_pencil.py on 4.3+). The brush script uses native operator replay on Blender 4.4 and later. Older versions run native Dyntopo flood fill and Multires reshape without stroke replay. OpenSSL is needed for network hosting and TLS tests.
+Also run the same headless command for blender_animation.py, blender_rig.py, blender_tools.py, blender_textures.py, blender_sculpt.py, blender_brush.py, blender_lattice.py, blender_modifiers.py, blender_curves.py, blender_editmesh.py blender_updates.py, blender_views.py, blender_cursor.py, blender_collaboration.py, blender_shapes.py, blender_nodegroups.py, blender_physics.py and the appropriate drawing test (blender_legacy.py on 4.2 or blender_pencil.py on 4.3+). The brush script uses native operator replay on Blender 4.4 and later. Older versions run native Dyntopo flood fill and Multires reshape without stroke replay. OpenSSL is needed for network hosting and TLS tests.
 
-Each duet uses loopback, two separate Blender processes with factory data and a supervised relay. The first queues changes against the same revision and tests merging, creation, parenting, renaming and unlinking. The advanced scenario exchanges a posed and skinned armature, keyframes and painted textures over TLS. The surface scenario exchanges an adaptive sculpt and multiresolution displacements. The motion scenario simulates the modal flag and performs six native translations, a cancel and a deferred change to another object. The modeling scenario checks a live deformed mesh, independent corner edits, new curves, text, subdivision and UVs. The presence scenario routes known pointer locations through the window and network stack and checks camera isolation, matching views, insertion positions, opt-out and disconnect. The ink scenario exchanges drawings and materials in Paint Mode, then races two appends to one keyframe and tests erasure. Grease Pencil's native brush replay runs on 5.3+. Earlier versions use native drawings and stroke data operations. Mouse input, perceived latency, GPU shading, interaction with unrelated add-ons and real WAN connections require separate evaluation.
+Each duet uses loopback, two separate Blender processes with factory data and a supervised relay. The first queues changes against the same revision and tests merging, creation, parenting, renaming and unlinking. The advanced scenario exchanges a posed and skinned armature, keyframes and painted textures over TLS. The surface scenario exchanges an adaptive sculpt and multiresolution displacements. The motion scenario simulates the modal flag and performs six native translations, a cancel and a deferred change to another object. The modeling scenario checks a live deformed mesh, independent corner edits, new curves, text, subdivision and UVs. The presence scenario routes known pointer locations through the window and network stack and checks camera isolation, matching views, insertion positions, opt-out and disconnect. The ink scenario exchanges drawings and materials in Paint Mode, then races two appends to one keyframe and tests erasure. Grease Pencil's native brush replay runs on 5.3+. Earlier versions use native drawings and stroke data operations. The shared scenario merges simultaneous edits to separate lines and checks a playhead change with a second edit to a partly animated transform. The pipeline scenario updates a generated mesh, an animated shape key and rigid body settings from the second client. The ensemble suite tests seven cases on two or three live clients, including reconnection, shape key persistence, object replacement, append races and delayed welcome processing.
+
+Mouse input, perceived latency, GPU shading, interaction with unrelated add-ons and real WAN connections require separate evaluation.
 
 Run `blender -b --factory-startup --online-mode --python-exit-code 1 --python tests/bench_scene.py` for local medians in milliseconds. Use the same script and Blender build with each checkout. The fixture has 253 objects, 250 copied meshes and 50 extra materials. `one_move_ms` covers capture, field comparison, patch assembly and a simulated acknowledgement. `with_depsgraph_ms` adds actual Blender evaluation and notifications. `receive_ms` measures applying and reading back an already decoded position. No benchmark opens a socket or measures viewport frames.
+
+Run `blender -b --factory-startup --offline-mode --python-exit-code 1 --python tests/bench_ink.py` from Blender 4.3 onward for synthetic Grease Pencil drawings. The fixture records serialized patch sizes, decompression counts and five measured iterations after a warm-up. It includes local receiver processing through readback and excludes the transport and GPU. Append `-- --baseline /path/to/clean/v0.4.0/checkout` to run the same measurement against the old extension.
 
 The workflow checks Blender's official release directories for the highest stable patch of each series on Linux x64 and verifies the archive SHA-256 before extraction. Run `python scripts/fetch_blender.py --matrix` to see the current list. Keep the extension manifest open-ended and add feature guards and tests as Blender APIs evolve. A failing matrix job requires investigation before claiming support.
 
@@ -54,14 +61,15 @@ Write-Output $env:BLEND_TOGETHER_TOKEN
 python blend_together/relay.py --bind 127.0.0.1 --port 9045
 ```
 
-For a remote team add `--tls` and set the bind IP to the intended VPN interface. Install OpenSSL on the host. A network listener refuses to start without TLS. The console prints `READY host:port fingerprint`. Assemble the private invitation as `bt2|IP|PORT|FINGERPRINT|TOKEN`. For plaintext loopback leave the fingerprint empty. Never publish or commit real invitations. Choose **Join room** on every client, including the first one. The first client seeds the room. Wait for revision 1 before inviting anyone else. Stop the relay to discard its in-memory state.
+For a remote team add `--tls` and set the bind IP to the intended VPN interface. Install OpenSSL on the host. A network listener refuses to start without TLS. The console prints `READY host:port fingerprint`. The invitation format stays at bt2. Clients negotiate protocol 3 inside the connection. Assemble the private invitation as `bt2|IP|PORT|FINGERPRINT|TOKEN`. For plaintext loopback leave the fingerprint empty. Never publish or commit real invitations. Choose **Join room** on every client, including the first one. The first client seeds the room. Wait for revision 1 before inviting anyone else. Stop the relay to discard its in-memory state.
 
 ## Code map
 
-- `relay.py` handles protocol 2 admission, membership, ephemeral TLS and ordered transactions. The first peer pins the Blender major.minor. A 4-byte big-endian size precedes each UTF-8 JSON frame.
+- `relay.py` handles protocol 3 admission, membership, ephemeral TLS and ordered transactions. The first peer pins the Blender major.minor. A 4-byte big-endian size precedes each UTF-8 JSON frame.
 - `sculpt.py` handles Dyntopo checkpoints and Multires reshaping. `animation.py` handles legacy and slotted Actions. `rig.py` handles armatures and skin data. `textures.py` validates and packs tiled texture pixels.
 - `presence.py` observes Blender window coordinates, handles editor matching and manages drawing callbacks. `views.py` projects working views and pointer rays. Optional visual coordinates use ephemeral presence messages with no effect on revisions.
-- `pencil.py` and `pencil_legacy.py` capture modern and 4.2 Grease Pencil data. Each frame is a separate field in the drawing patch. Layer layout changes are structural.
+- `pencil.py` and `pencil_legacy.py` capture modern and 4.2 Grease Pencil data. The wire representation separates stroke fields from frame metadata. Layer layout changes are structural.
+- `shared.py` handles opt-in frame, output and Notes channels. `physics.py` handles supported simulation properties. `shapes.py` validates keyed meshes. `nodegroups.py` reconstructs groups in dependency order.
 - `wire.py` polls non-blocking sockets on Blender's timer. `session.py` owns the connection, optional child relay, sampling, edit deferral and presence.
 - `sync.py` separates the accepted and locally desired states. A stale patch is rejected and retried after three-way reconciliation. No network thread touches Blender data.
 - `lattice.py` and `curves.py` map control points and layouts. `editmesh.py` reads a bounded copy between operators. `modifiers.py` validates the mesh modifier stack and resolves references after object creation.

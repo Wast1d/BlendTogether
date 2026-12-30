@@ -51,6 +51,12 @@ def mark_changes(scene, depsgraph):
         block = change.id.original
         if isinstance(block, bpy.types.Mesh):
             adapter.dirty.add(block.name)
+        elif isinstance(block, bpy.types.Key):
+            data = block.user
+            if isinstance(data, bpy.types.Mesh):
+                adapter.dirty.add(data.name)
+        elif isinstance(block, bpy.types.Text) and adapter.share_notes:
+            adapter.refresh.add("notes/Notes")
         elif block.bl_rna.identifier in {"GreasePencil", "GreasePencilv3"}:
             adapter.refresh.add("pencil/" + block.name)
         elif isinstance(block, bpy.types.Lattice):
@@ -99,6 +105,10 @@ class BT_Settings(PropertyGroup):
     fingerprint: StringProperty(name="TLS fingerprint", maxlen=64, options={"SKIP_SAVE"})
     public_ip: StringProperty(name="Public IPv4", maxlen=15, options={"SKIP_SAVE"})
     share_textures: BoolProperty(name="Share textures", default=True, options={"SKIP_SAVE"})
+    share_render: BoolProperty(name="Share output size, FPS & range", options={"SKIP_SAVE"})
+    share_timeline: BoolProperty(name="Share timeline position", options={"SKIP_SAVE"})
+    share_notes: BoolProperty(name="Share internal text Notes", options={"SKIP_SAVE"},
+                              description="Share only the internal Notes text with everyone in this room")
     share_view: BoolProperty(name="Share my view", default=True, options={"SKIP_SAVE"})
     share_pointer: BoolProperty(name="Share pointer and text cursor", default=True, options={"SKIP_SAVE"})
     show_views: BoolProperty(name="Show views", default=True, options={"SKIP_SAVE"})
@@ -126,6 +136,9 @@ class BT_OT_connect(Operator):
         if cfg.share_view or cfg.share_pointer:
             box.label(text=tr("Your enabled view and pointer are shared.",
                               "Vue et pointeur partagés selon vos réglages."), icon="HIDE_OFF")
+        if cfg.share_notes:
+            box.label(text=tr("Everyone in this room can read Notes.",
+                              "Tout le salon peut lire le texte Notes."), icon="INFO")
         if cfg.share_textures:
             box.label(text=tr("Referenced shader images will be shared.",
                               "Les images des shaders seront partagées."))
@@ -148,7 +161,8 @@ class BT_OT_connect(Operator):
             if self.host and cfg.public_ip:
                 address(cfg.public_ip, "host")
             active = Session(cfg.ip, cfg.port, cfg.nickname, token, self.host, cfg.interval,
-                             cfg.share_textures, cfg.fingerprint)
+                             cfg.share_textures, cfg.fingerprint, share_render=cfg.share_render,
+                             share_timeline=cfg.share_timeline, share_notes=cfg.share_notes)
             active.tracker = presence.Tracker(active)
             active.tracker.start()
             if not bpy.app.timers.is_registered(tick):
@@ -264,6 +278,9 @@ class BT_Panel:
             col.prop(cfg, "port")
             col.prop(cfg, "interval", text=tr("Interval (s)", "Intervalle (s)"))
             layout.prop(cfg, "share_textures", text=tr("Share textures", "Partager les textures"))
+            layout.prop(cfg, "share_render", text=tr("Share output & FPS", "Partager format et cadence"))
+            layout.prop(cfg, "share_timeline", text=tr("Share playhead", "Partager la tête de lecture"))
+            layout.prop(cfg, "share_notes", text=tr("Share text named Notes", "Partager le texte Notes"))
             share_options(layout, cfg)
             if cfg.ip.startswith("127."):
                 note(layout, tr("Local only. For a team, enter your VPN IPv4 before hosting.",

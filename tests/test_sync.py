@@ -11,6 +11,28 @@ class ReplicaTests(unittest.TestCase):
         self.initial = {"material/Stone": {"color": "white", "rough": 1}}
         self.rep = sync.Replica(dict(client="me", revision=7, state=self.initial), None)
 
+    def test_axis_merge_with_shared_reference_frame(self):
+        base = {"location": [0, 0, 0], "parent": "root"}
+        left = dict(base, location=[1, 2, 0])
+        right = dict(base, location=[4, 0, 3])
+        conflicts = set()
+        result = sync.merge("object/Cube", base, left, right, conflicts, None)
+        self.assertEqual(result["location"], [4, 2, 3])
+        self.assertEqual(conflicts, {"object/Cube"})
+        renamed = dict(right, parent="new")
+        self.assertEqual(sync.merge("object/Cube", base, left, renamed, set(), None), renamed)
+
+    def test_notes_lines_and_structural_collision(self):
+        base = {"count": 2, "0": "a", "1": "b"}
+        left, right = {**base, "0": "c"}, {**base, "1": "d"}
+        conflicts = set()
+        result = sync.merge("notes/Notes", base, left, right, conflicts, None)
+        self.assertEqual(result, {"count": 2, "0": "c", "1": "d"})
+        self.assertFalse(conflicts)
+        shortened = {"count": 1, "0": "a"}
+        self.assertEqual(sync.merge("notes/Notes", base, shortened, right, conflicts, None), right)
+        self.assertEqual(conflicts, {"notes/Notes"})
+
     def test_roundtrip(self):
         for state in ({}, {"a": {}}, {"material/Stone": {"a": None}}, self.initial):
             self.assertEqual(sync.updated(self.initial, sync.difference(self.initial, state)), state)

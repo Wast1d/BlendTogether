@@ -160,7 +160,8 @@ def merge(topic, base, local, remote, conflicts, geometry):
     # Deletion vs edit, concurrent creations and connectivity changes cannot
     # be composed field by field. The first accepted version stays visible.
     is_mesh = topic.startswith(("mesh/", "multires/"))
-    structural = ("topology",) if is_mesh else {
+    structural = ("topology", "shape_layout") if is_mesh else {
+        "group": ("layout",), "notes": ("count",), "object": ("kind",),
         "texture": ("layout",), "skin": ("layout", "groups"), "rig": ("rest",),
         "lattice": ("layout",), "curve": ("layout",), "font": ("layout",), "pencil": ("layout",),
     }.get(topic.partition("/")[0], ())
@@ -177,6 +178,22 @@ def merge(topic, base, local, remote, conflicts, geometry):
         if ours == original or ours == theirs:
             continue
         if original != theirs:
+            if (topic.startswith("object/") and key in ("location", "scale")
+                    and all(base.get(k) == local.get(k) == remote.get(k)
+                            for k in ("parent", "inverse", "rotation_mode"))
+                    and all(isinstance(v, list) and len(v) == 3 and
+                            all(type(n) in (float, int) for n in v)
+                            for v in (original, ours, theirs))):
+                axes = theirs.copy()
+                for i, value in enumerate(ours):
+                    if value == original[i] or value == theirs[i]:
+                        continue
+                    if theirs[i] != original[i]:
+                        conflicts.add(topic)
+                    else:
+                        axes[i] = value
+                merged[key] = axes
+                continue
             if topic.startswith("pencil/") and key.startswith("f:"):
                 drawing = merge_drawing(original, ours, theirs, conflicts, topic)
                 if drawing is not None:

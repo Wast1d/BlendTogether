@@ -4,11 +4,11 @@
 
 Sculpt one side of a model while another artist works on its surface, lights or camera. BlendTogether is a self-hosted Blender extension. It runs a small room server from Blender, shows who is working on which object and exchanges edits over a private network. The extension requires no account or external Python packages.
 
-**0.4.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.4 uses protocol 2. Update every client **and the standalone relay** to 0.4.0. An older relay cannot forward the new view and pointer fields.
+**0.5.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.5 uses protocol 3. Update every client **and the standalone relay** to 0.5.0. An incompatible extension or relay will refuse the connection.
 
 ## First session
 
-1. Download **blend_together-0.4.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.4.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
+1. Download **blend_together-0.5.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.5.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
 2. Enable **Allow Online Access** under **Preferences → System**. Use the same Blender major and minor version on every machine, for example 5.3.x. Open separate copies of the same .blend with matching assets and names. Start in Object Mode.
 3. In the 3D Viewport or Shader Editor, press **N → Together**. Set a display name. The host enters their own private VPN IPv4 or trusted LAN IPv4, selects **Host a room** and then **Copy invitation**. For two instances on one computer, leave 127.0.0.1. If prompted by your firewall, allow only the intended private network.
 4. Send the invitation privately. Guests choose **Paste invitation → Join room**. Joining can replace matching objects, geometry and materials. Local-only objects are left alone. Check the people list and any skipped items.
@@ -19,18 +19,28 @@ Sculpt one side of a model while another artist works on its surface, lights or 
 
 For a standalone server **all** artists choose Join room. The first client publishes the initial scene. Later clients receive the room state. The room owner provides an invitation containing the address each artist can reach.
 
+## Optional sharing
+
+Choose these in **N → Together** before joining. Each option starts off. Enable the same ones on each participating machine.
+
+- **Share playhead** sends the current frame and subframe. Let one person scrub or play while others follow the sampled positions. Local playback clocks can drift.
+- **Share output & FPS** sends resolution, percentage, pixel aspect, transparent film, frame range, frame step and frame rate. File destinations, render engines and device settings stay local.
+- **Share text named Notes** syncs only an internal Text Editor block called `Notes`. Create that block on the first artist's machine. Changes on different lines can merge while the line count stays fixed. A receiving editor keeps a copy of differing nonempty local notes on first replacement. File-backed texts, registered modules and Live Edit are excluded. Never put secrets in Notes or execute received text.
+
+**Everyone in the room receives the shared data.** These options control publishing and applying updates on your machine. The relay has no per-user access lists.
+
 ## See where other artists are working
 
 In **N → Together**, **Share my view** and **Share pointer & caret** control what you send. Both are enabled by default and can be changed before connecting or during a session. **Views** and **Pointers** control what you see. Keep Blender's viewport overlays enabled.
 
-- A colored camera outline shows the other artist's working view. Click the camera button next to their name in a 3D View to match the orientation, focus and distance once. This leaves the scene camera alone. Different lenses and viewport sizes can change the framing.
+- A colored camera outline shows the other artist's working view. Click the camera button next to their name in a 3D View to match the orientation, projection, lens and focus once. This leaves the scene camera alone. Sensor fit, camera shift, zoom and viewport size can still affect framing.
 - A labeled pointer marks a 3D surface or drawing plane. In empty space it uses the view pivot depth. Snapping to another Grease Pencil stroke is approximate. Pointers also appear on matching images and node trees.
 - The Text Editor shows the insertion point and the pointer on a matching text block. Use the same contents for accurate positioning. Only the matching identifier and coordinates travel. Text Editor contents, file paths and keystrokes are excluded from presence messages. A 3D Text object's actual geometry and text still sync when leaving Edit Mode.
 - These markers are temporary. They do not appear in renders or saved projects. They clear on disconnect and expire if the peer goes silent.
 
 ## Draw together
 
-Add a **Grease Pencil** object and enter Draw Mode. Use a visible, unlocked layer and matching timeline frames. Strokes and erasures are sent after the gesture ends. Both artists can stay in Draw Mode. New strokes appended concurrently to an unchanged drawing can merge. Coordinate erasing, editing existing strokes, reordering layers and changing materials. Exit Edit or Sculpt Mode on the drawing to receive waiting changes.
+Add a **Grease Pencil** object and enter Draw Mode. Use a visible, unlocked layer and matching timeline frames. Strokes and erasures are sent after the gesture ends. Both artists can stay in Draw Mode. A point edit sends only the affected stroke. Separate stroke edits and concurrent additions can merge. Coordinate erasing, editing the same stroke, reordering layers and changing materials. Exit Edit or Sculpt Mode on the drawing to receive waiting changes.
 
 The drawing adapter supports up to 128 layers, 4,096 frames and 500,000 points within the room size limit. Blender 4.2 supports up to 16,384 strokes with 8,192 points each. Newer releases support 32,768 strokes in total. The sidebar reports unsupported drawings. Keep backups before joining.
 
@@ -40,24 +50,25 @@ The default sampling interval is **0.04 s**. Change **Interval (s)** in the Toge
 
 - Move, scale or rotate existing objects. Other clients can follow your gesture. Canceling it sends the restored transform. Incoming edits wait while a transform is in progress.
 - Add a lattice and a **Lattice** modifier on a mesh. Select the cage as the modifier target. Moving cage points in Edit Mode updates the evaluated mesh on the other client. Different points merge independently. Resize a cage one artist at a time.
-- Extrude, subdivide or edit UVs on a small base mesh. Changes publish between completed operations in Edit Mode. The preview is limited to 50,000 vertices, 100,000 edges, 50,000 faces, 200,000 corners and 16 MiB of layers. For heavier meshes, weighted meshes and Multires, leave Edit Mode. Custom normals and shape-key geometry remain unsupported.
+- Extrude, subdivide or edit UVs on a small base mesh. Changes publish between completed operations in Edit Mode. The preview is limited to 50,000 vertices, 100,000 edges, 50,000 faces, 200,000 corners and 16 MiB of layers. For heavier meshes, weighted meshes and Multires, leave Edit Mode. Use Object Mode to share mesh shape keys. Custom normals remain local.
 
 ## What travels
 
 | Area | Shared in this alpha | Local or unsupported |
 | --- | --- | --- |
-| Scene | Transforms, object parenting, collection membership, renames, addition and removal of meshes, cameras, lights, empties, lattices, curves, text and armatures | Collection hierarchy, bone parenting, library overrides, object constraints, simulation and render settings |
-| Mesh | Base geometry, connectivity, face material indices, UV coordinates, seams, color layers, sharp edges and creases | Shape key geometry, custom normals and in-progress Edit Mode operations |
+| Scene | Transforms, object parenting, collection membership, renames, addition and removal of meshes, cameras, lights, empties, lattices, curves, text and armatures. Active camera, focus target and common object constraints | Collection hierarchy, bone parenting, library overrides, mixed unsupported constraint stacks |
+| Mesh | Base geometry, connectivity, face material indices, UV coordinates, seams, color layers, sharp edges and creases, mesh shape key geometry and values, single-user weighted topology replacements | Custom shape key timing, custom normals and in-progress Edit Mode operations |
 | Grease Pencil | Polygonal strokes, erasing, layers, keyframes, thickness, opacity, vertex colors, stroke and fill styles, material slots | Annotations, curves, masks, layer groups, parenting, weights, custom attributes, shared drawings and brush or material texture files |
 | Lattices | Cage resolution, live control points, interpolation, outside mode, weights and mesh modifier targets | Shape keys, weighted multi-user cages and cages above 32,000 points |
 | Curves and text | Classic Bézier, poly and NURBS splines, handles, bevel, taper, formatted text and material slots after Edit Mode | Hair curves, surfaces, custom bevel profiles, multiple text boxes, shape keys and font file transfer |
 | Sculpt | Fixed-topology positions, masks, face sets, Dyntopo checkpoints and Multires displacements | Active Dyntopo BMesh, custom brushes, stroke history and external Multires storage |
-| Shading | Built-in shader nodes, links, input values, ramps, curves, layouts, material slots, existing group internals, world and light node trees | New group interfaces, scripts, custom nodes, Geometry Nodes graphs |
+| Shading | Built-in shader nodes, links, input values, ramps, curves, layouts, material slots, new and nested shader groups, flat interfaces, world and light node trees | Scripts, interface panels and custom nodes |
 | Textures | Referenced still images, packed and generated images, painted pixels in 128 × 128 tiles | UDIM sets, sequences, movies, external file paths and multiview |
 | Rigging | Rest bones, parenting, poses, IK and common pose constraints, weight groups and Armature modifiers | Bone collections, rig scripts, arbitrary custom properties, mixed unsupported constraint stacks |
-| Animation | Active Action F-curves, including keyframes, interpolation and handles on supported object, bone, shape key, camera, light and shader properties | Drivers, NLA strips, modified or sampled curves, shared slots and playback synchronization |
+| Animation | Active Action F-curves, including keyframes, interpolation and handles on supported object, bone, shape key, camera, light and shader properties | Drivers, NLA strips, modified or sampled curves, shared slots and exact playback timing |
 | Modifiers | Selected properties in [30 mesh modifier families](blend_together/modifiers.py), including Lattice, Curve, Boolean, Shrinkwrap, Simple Deform and fixed-count Array. Local-only entries can coexist with shared modifiers | Bound caches, custom falloffs and profiles, arbitrary fields, excessive subdivision or repetition |
-| Geometry Nodes | Numeric, vector, color, rotation and boolean inputs on matching existing modifiers and groups | Graph transfer, attributes, bakes, files and creation of new groups |
+| Geometry Nodes | Supported built-in graphs, nested groups, mesh modifiers, links, ordered multi-inputs and input overrides | Simulation zones, bakes, scripts, file inputs, string sockets and interface panels |
+| Physics | Active and passive rigid bodies, gravity, world settings, selected Cloth, Soft Body and Collision properties | Simulation caches, baked data, rigid body constraints and multiple modifiers of the same physics type |
 | Team | Display name, active object, mode, working view, pointer, Text Editor insertion position and connection status | Chat, Text Editor contents, 3D font insertion position, selection, matching undo histories and persistent accounts |
 
 ## Working with detailed assets
@@ -65,15 +76,15 @@ The default sampling interval is **0.04 s**. Change **Interval (s)** in the Toge
 - **Curves and text** support up to 32,768 points, 1,024 splines or 8,192 characters. Install the same fonts on both machines. Modifier texture and collection references require matching local data. Use the same names for referenced objects.
 - **Dyntopo** uses a private sculpt mesh while active. Use **Publish and exit Dyntopo** to flush the geometry, or disable Dyntopo yourself. Only one person should change the topology of a given mesh at once.
 - **Multires** uses the finest evaluated surface and Blender's native reshape operation. Keep a single-user mesh with a standalone, internally stored Multires modifier. Complete the stroke and return to Object Mode on both ends for reliable exchange. Up to 8 levels and 2 million evaluated vertices are permitted. Destructive level removal stays local.
-- **Animation and rigs** use a channel per curve and a single rest skeleton per armature. Use visible, single-user rigs, return to Object Mode for rest and skin edits, and coordinate bone renames. Use matching shape keys, group interfaces and other dependencies. View playback and undo are local.
+- **Animation and rigs** use a channel per curve and a single rest skeleton per armature. Use visible, single-user rigs, return to Object Mode for rest and skin edits, and coordinate bone renames. Mesh shape keys support up to 512 keys and 8 million key points within the room size limit. Animated key layouts permit additions at the end. Removing unanimated keys makes a local recovery mesh named `BT Backup - …`. Undo stays local.
 - **Share textures** is on by default. It publishes supported images referenced by shared shader trees. Disable it before joining to skip sending and applying pixel edits. The server still sends shared data to every member. A first remote edit of an existing image makes a backup data-block and remaps users to a packed copy. Save locally painted source images yourself. Up to 4096 pixels per side for byte images, 2048 for floating-point images and 32 MiB encoded per image.
-- Object names establish identity on join. Coordinate creation and renaming to avoid collisions. Materials, images, collections and meshes can affect other scenes using them. Remote removal unlinks objects and keeps their data-blocks with a fake user. Work in a single scene on isolated copies.
+- Object names establish identity on first join. The same open scene remembers managed objects when it reconnects to the same running room. Closing Blender or reloading a project loses that association. Coordinate creation and renaming to avoid collisions. Materials, images, collections and meshes can affect other scenes using them. Remote removal unlinks objects and keeps their data-blocks with a fake user. Work in a single scene on isolated copies.
 
 ## How concurrent editing works
 
-Only changed fields travel after the initial snapshot. A relay assigns increasing revisions. When two edits race, the client merges changes and resubmits against the accepted revision. Separate shader inputs and distinct vertices in the same 256-vertex chunk can merge. For competing edits to one vertex, one field, a ramp, an attribute layer or a modifier stack, the first accepted version wins. Connectivity changes are atomic for the whole mesh. Coordinate any remeshing. Conflicts and unsupported updates appear in the sidebar. If data diverges, save separate copies and restart from a reviewed file. Undo is local and can publish another change.
+Only changed fields travel after the initial snapshot. A relay assigns increasing revisions. When two edits race, the client merges changes and resubmits against the accepted revision. Separate shader inputs, distinct vertices in the same 256-vertex chunk and independent translation or scale axes in an unchanged parent frame can merge. For competing edits to one vertex, one field, a ramp, an attribute layer or a modifier stack, the first accepted version wins. Connectivity changes are atomic for the whole mesh. Coordinate any remeshing. Conflicts and unsupported updates appear in the sidebar. If data diverges, save separate copies and restart from a reviewed file. Undo is local and can publish another change.
 
-One server holds one room in memory. It accepts up to 32 connections and a serialized room just under 64 MiB, including compressed mesh blocks and JSON encoding. These are limits, not performance targets. Start small. Large models, busy scenes and slow networks may stall updates. The Blender timer operates on the main thread. A separate Python process runs the relay.
+One server holds one room in memory. It accepts up to 32 connections and a serialized room just under 64 MiB, including compressed mesh blocks and JSON encoding. Start small. Large models, busy scenes and slow networks may stall updates. The Blender timer operates on the main thread. A separate Python process runs the relay.
 
 ## Compatibility and development
 

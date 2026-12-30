@@ -9,6 +9,7 @@ import bpy
 from mathutils import Matrix
 
 from . import animation, curves, editmesh, lattice, mesh, rig, sculpt, shaders, textures
+from . import nodegroups, physics, shared
 from .modifiers import apply_modifiers, capture_modifiers
 
 if bpy.app.version < (4, 3, 0):
@@ -18,6 +19,7 @@ else:
     from . import pencil
     PENCIL = "GREASEPENCIL"
 
+APPLY_ERRORS = (KeyError, AttributeError, RuntimeError, TypeError, ValueError, IndexError, OverflowError)
 OBJECT = ("rotation_mode", "location", "rotation_euler", "rotation_quaternion",
           "rotation_axis_angle", "scale", "color", "hide_render", "display_type",
           "show_in_front", "empty_display_type", "empty_display_size")
@@ -25,7 +27,8 @@ LIGHT = ("type", "color", "energy", "use_shadow", "shadow_soft_size", "angle",
          "shape", "size", "size_y", "spot_size", "spot_blend", "spread")
 CAMERA = ("type", "lens", "sensor_fit", "sensor_width", "sensor_height", "shift_x",
           "shift_y", "ortho_scale", "clip_start", "clip_end", "display_size")
-DOF = ("use_dof", "focus_distance", "aperture_fstop", "aperture_blades", "aperture_ratio")
+DOF = ("use_dof", "focus_distance", "aperture_fstop", "aperture_blades", "aperture_ratio",
+       "aperture_rotation", "focus_subtarget")
 TRANSFORM = OBJECT[:6]
 DATA = {"MESH": "meshes", "LIGHT": "lights", "CAMERA": "cameras", "ARMATURE": "armatures",
         "LATTICE": "lattices", "CURVE": "curves", "FONT": "curves", PENCIL: None}
@@ -83,7 +86,13 @@ def shader_groups(tree, result):
 
 
 class Scene:
-    def __init__(self, scene, share_textures=False):
+    def __init__(self, scene, share_textures=False, *, share_render=False, share_timeline=False,
+                 share_notes=False):
+        self.share_render = share_render
+        self.share_timeline = share_timeline
+        self.share_notes = share_notes
+        self.backup_notes = True
+        self.managed_physics = {}
         self.share_textures = share_textures
         self.refresh = set()
         self.pending_sculpts = set()
@@ -94,6 +103,7 @@ class Scene:
         self.rescan = False
         self.next_audit = 0
         self.ids = {}
+        self.used_ids = set()
         self.unlinked = {}
         self.dirty = set()
         self.warnings = {}
@@ -109,10 +119,48 @@ class Scene:
         # Local UIDs survive renames without adding properties to user objects.
         if obj.session_uid not in self.ids:
             key = obj.name
-            if key in self.ids.values():
+            if key in self.used_ids:
                 key = uuid.uuid4().hex
             self.ids[obj.session_uid] = key
+            self.used_ids.add(key)
         return self.ids[obj.session_uid]
+
+    def capture_shared(self, scene, result, previous):
+        result["scene/camera"] = {"active": self.identify(scene.camera) if scene.camera else ""}
+        if self.share_timeline:
+            result["scene/playhead"] = shared.playhead(scene)
+        for key, enabled, read_value in (
+            ("scene/render", self.share_render, lambda: shared.render(scene)),
+            ("notes/Notes", self.share_notes, shared.notes),
+        ):
+            if not enabled:
+                continue
+            try:
+                value = read_value()
+                if value is not None:
+                    result[key] = value
+                elif key in previous:
+                    # Deleting local notes does not delete anyone else's text.
+                    result[key] = previous[key]
+            except APPLY_ERRORS as exc:
+                self.warnings[key] = str(exc)
+                if key in previous:
+                    result[key] = previous[key]
+
+    def apply_shared(self, scene, key, values, objects):
+        if key == "camera":
+            ref = values["active"]
+            camera = objects.get(ref)
+            if ref and (not camera or camera.type != "CAMERA"):
+                raise ValueError("Missing scene camera")
+            if camera != scene.camera:
+                scene.camera = camera
+        elif key == "world":
+            physics.apply_world(scene, values)
+        elif key == "render" and self.share_render:
+            shared.render(scene, values)
+        elif key == "playhead" and self.share_timeline:
+            shared.playhead(scene, values)
 
     def capture_extras(self, result, previous, objects, materials, groups, full):
         now = time.monotonic()
@@ -148,6 +196,7 @@ class Scene:
                         if node.bl_idname in ("ShaderNodeTexImage", "ShaderNodeTexEnvironment") and node.image:
                             images[node.image.name] = node.image
 
+        sample("scene/world", physics.capture_world, self.scene())
         for name, obj in objects.items():
             action("object", name, obj)
             if obj.type == "ARMATURE" and local(obj.data):
@@ -161,6 +210,7 @@ class Scene:
                 if obj.type == "LIGHT":
                     graph("emitter", obj.data)
             elif obj.type == "MESH" and local(obj.data):
+                sample("physics/" + name, physics.capture, obj)
                 action("keys", name, obj.data.shape_keys)
                 key, detail = "skin/" + name, "multires/" + name
                 if obj.data.is_editmode or obj.use_dynamic_topology_sculpting:
@@ -225,6 +275,11 @@ class Scene:
             elif obj.mode == "OBJECT" and obj.session_uid in self.ids:
                 keys.add("object/" + self.ids[obj.session_uid])
         result = previous
+        if self.share_timeline and not dragging:
+            playhead = shared.playhead(self.scene())
+            if previous.get("scene/playhead") != playhead:
+                result = previous.copy()
+                result["scene/playhead"] = playhead
         for key in keys:
             old = previous.get(key)
             if old is None:
@@ -282,7 +337,7 @@ class Scene:
                     write(obj, TRANSFORM, state[topic])
                 else:
                     self.apply_block("lattice", topic[8:], state[topic], previous[topic])
-            except (KeyError, AttributeError, RuntimeError, TypeError, ValueError, IndexError) as exc:
+            except APPLY_ERRORS as exc:
                 self.failures[topic] = str(exc) or "Unsupported change"
         bpy.context.view_layer.update()
         return True
@@ -308,6 +363,7 @@ class Scene:
         editing = set()
         result, materials, groups, objects = {}, {}, {}, {}
         self.warnings.clear()
+        self.capture_shared(scene, result, previous)
         for obj in list(scene.objects):
             if not local(obj):
                 continue
@@ -322,6 +378,10 @@ class Scene:
                 fields["inverse"] = plain(obj.matrix_parent_inverse)
             if obj.type == "MESH":
                 fields["modifiers"] = capture_modifiers(obj)
+                nodegroups.collect(obj, groups, materials)
+            fields["constraints"] = rig._constraints(obj)
+            if fields["constraints"] is None:
+                self.warnings[key] = "Unsupported constraint stack kept local"
             fields["collections"] = sorted(memberships.get(obj.session_uid, ()))
             result[key] = fields
             for slot in obj.material_slots:
@@ -339,7 +399,9 @@ class Scene:
                     result["emitter/" + data.name] = shaders.capture_tree(data.node_tree)
                     shader_groups(data.node_tree, groups)
             elif obj.type == "CAMERA":
-                result[topic] = dict(read(data, CAMERA), dof=read(data.dof, DOF))
+                focus = data.dof.focus_object
+                result[topic] = dict(read(data, CAMERA), dof=read(data.dof, DOF),
+                                     focus=self.identify(focus) if focus else "")
             elif obj.type == PENCIL:
                 slots = "ink_slots/" + data.name
                 if pencil_busy(data.name):
@@ -414,31 +476,133 @@ class Scene:
             result["world/" + scene.world.name] = shaders.capture_tree(scene.world.node_tree)
             shader_groups(scene.world.node_tree, groups)
         for name, group in groups.items():
-            result["group/" + name] = shaders.capture_tree(group)
+            topic = "group/" + name
+            try:
+                result[topic] = nodegroups.capture(group)
+            except APPLY_ERRORS as exc:
+                self.warnings[topic] = str(exc)
+                if topic in previous:
+                    result[topic] = previous[topic]
         self.edit_meshes = editing
         self.capture_extras(result, previous, objects, materials, groups, full)
         self.dirty.clear()
         return result
 
-    def resolve(self, scene, key, values, objects):
+    def archive(self, scene, key, obj):
+        if obj.mode != "OBJECT":
+            raise ValueError("Object is busy")
+        if any(s != scene for s in obj.users_scene):
+            raise ValueError("Cannot archive an object shared with another scene")
+        self.unlinked[key] = (obj.session_uid, obj.use_fake_user)
+        obj.use_fake_user = True
+        for col in obj.users_collection:
+            if col == scene.collection or (local(col) and col in scene.collection.children_recursive[:]):
+                col.objects.unlink(obj)
+        if not obj.users_collection:
+            obj.name = ".BT-archive-" + uuid.uuid4().hex
+
+    def stage(self, scene, objects, state, previous, by_type):
+        # Validate replacements *before* freeing names, changing slots or removing modifiers.
+        users, skins, blocked = {}, {}, set()
+        if not by_type["object"] and not by_type["mesh"]:
+            return skins, blocked
+        for topic, fields in state.items():
+            if topic.startswith("object/") and fields.get("kind") == "MESH":
+                users.setdefault(fields["data"], []).append(topic[7:])
+        for name, keys in users.items():
+            if len(keys) == 1:
+                skins[name] = state.get("skin/" + keys[0])
+        for topic, name, values in by_type["mesh"]:
+            if values is None:
+                continue
+            data = bpy.data.meshes.get(name)
+            old = previous.get(topic)
+            if data and (not old or old.get("topology") != values.get("topology")
+                         or old.get("shape_layout") != values.get("shape_layout")):
+                try:
+                    mesh.preflight(data, values, old, skins.get(name))
+                except APPLY_ERRORS as exc:
+                    self.failures[topic] = str(exc)
+                    blocked.update((topic, "slots/" + name))
+                    for key in users.get(name, []):
+                        blocked.update((kind + "/" + key for kind in ("object", "skin", "multires", "physics")))
+        renames = {}
+        for topic, key, fields in by_type["object"]:
+            if topic in blocked:
+                continue
+            obj = objects.get(key)
+            try:
+                if fields is None:
+                    self.managed_physics.pop(key, None)
+                    if obj:
+                        self.archive(scene, key, obj)
+                        del objects[key]
+                    continue
+                name = block_name(fields["name"])
+                if fields["kind"] == "MESH":
+                    data_name = block_name(fields["data"])
+                    incoming = state.get("mesh/" + data_name)
+                    changing = not obj or obj.type != "MESH" or obj.data.name != data_name
+                    if changing and not incoming:
+                        raise ValueError("Missing replacement mesh. Kept local geometry.")
+                    if changing and not bpy.data.meshes.get(data_name):
+                        # A temporary, unlinked owner also validates incoming shape keys.
+                        probe = bpy.data.meshes.new(".BT-check")
+                        owner = bpy.data.objects.new(".BT-check", probe)
+                        try:
+                            mesh.preflight(probe, incoming, skin=skins.get(data_name))
+                        finally:
+                            bpy.data.objects.remove(owner)
+                            bpy.data.meshes.remove(probe)
+                if obj and obj.name != name:
+                    if obj.mode != "OBJECT":
+                        raise ValueError("Cannot rename a busy object")
+                    renames[key] = name
+            except APPLY_ERRORS as exc:
+                self.failures[topic] = str(exc)
+                blocked.add(topic)
+        # Reject a chain ending at an unrelated ID. Swaps and cycles are valid.
+        while True:
+            free = {objects[k].name for k in renames}
+            invalid = [k for k, n in renames.items() if n not in free and bpy.data.objects.get(n)]
+            if not invalid:
+                break
+            for key in invalid:
+                del renames[key]
+                blocked.add("object/" + key)
+                self.failures["object/" + key] = "Object name already in use"
+        for key in renames:
+            objects[key].name = ".BT-rename-" + uuid.uuid4().hex
+        for key, name in renames.items():
+            objects[key].name = name
+        return skins, blocked
+
+    def resolve(self, scene, key, values, objects, state):
         kind = values["kind"]
         name = block_name(values["name"])
         obj = objects.get(key)
         if not obj and key in self.unlinked:
             uid, fake_user = self.unlinked[key]
             archived = next((o for o in bpy.data.objects if o.session_uid == uid), None)
-            if archived and archived.type == kind and local(archived):
+            if archived and archived.type == kind and local(archived) and not bpy.data.objects.get(name):
                 obj = archived
                 scene.collection.objects.link(obj)
                 obj.use_fake_user = fake_user
                 del self.unlinked[key]
         if not obj:
             obj = scene.objects.get(name)
-            if obj and self.ids.get(obj.session_uid, key) != key:
-                if self.ids.get(obj.session_uid) != obj.name:
-                    raise ValueError("Object name collision")
-        if obj and (not local(obj) or obj.type != kind):
-            raise ValueError("Object name already used with a different type or library")
+            if obj:
+                old_key = self.ids.get(obj.session_uid, key)
+                if old_key != key:
+                    if old_key != name or "object/" + old_key in state:
+                        raise ValueError("Object name collision")
+                    objects.pop(old_key, None)
+        if obj and not local(obj):
+            raise ValueError("Linked object")
+        convert = obj and obj.type != kind
+        if convert and (kind not in ("MESH", "CURVE", "FONT") or obj.mode != "OBJECT"
+                        or any(s != scene for s in obj.users_scene)):
+            raise ValueError("Cannot safely convert object")
         if not obj:
             if kind not in DATA and kind != "EMPTY":
                 raise ValueError(f"Start with a matching {kind} object")
@@ -449,8 +613,16 @@ class Scene:
             blocks = pencil.blocks() if kind == PENCIL else getattr(bpy.data, DATA[kind])
             data_name = block_name(values["data"])
             data = blocks.get(data_name)
+            if (not data and kind == "MESH" and obj and not convert and local(obj.data)
+                    and obj.data.users == 1 and "mesh/" + obj.data.name not in state):
+                # A rename should retain the original shape keys, drivers and local references.
+                mesh.preflight(obj.data, state["mesh/" + data_name], skin=state.get("skin/" + key))
+                data = obj.data
+                data.name = data_name
             if not data:
                 if kind in ("CURVE", "FONT"):
+                    if kind.lower() + "/" + data_name not in state:
+                        raise ValueError("Missing replacement curve")
                     data = blocks.new(data_name, kind)
                 else:
                     data = blocks.new(data_name, "POINT") if kind == "LIGHT" else blocks.new(data_name)
@@ -459,13 +631,37 @@ class Scene:
                 raise ValueError("Incompatible curve data")
             if not local(data) and (not obj or data != obj.data):
                 raise ValueError("Cannot replace linked data")
-        if not obj:
+        if convert:
+            if kind in ("CURVE", "FONT"):
+                curves.apply(data, state[kind.lower() + "/" + data.name])
+            replacement = bpy.data.objects.new(".BT-convert", data)
+            old = obj
+            active = bpy.context.view_layer.objects.active == old
+            selected = old.select_get()
+            old.user_remap(replacement)
+            old.name = ".BT-original-" + uuid.uuid4().hex
+            old.use_fake_user = True
+            self.ids.pop(old.session_uid, None)
+            obj = replacement
+            if obj.name not in scene.objects:
+                scene.collection.objects.link(obj)
+            bpy.context.view_layer.update()
+            if obj.name in bpy.context.view_layer.objects:
+                obj.select_set(selected)
+                if active:
+                    bpy.context.view_layer.objects.active = obj
+        elif not obj:
             obj = bpy.data.objects.new(name, data)
             scene.collection.objects.link(obj)
         elif data and obj.data != data:
+            if local(obj.data) and obj.data.users == 1:
+                obj.data.use_fake_user = True
             obj.data = data
         obj.name = name
+        if obj.name != name:
+            raise ValueError("Object name collision")
         self.ids[obj.session_uid] = key
+        self.used_ids.add(key)
         objects[key] = obj
 
     def apply_object(self, obj, fields, objects, scene):
@@ -482,9 +678,19 @@ class Scene:
                 obj.parent = parent
             if plain(obj.matrix_parent_inverse) != fields["inverse"]:
                 obj.matrix_parent_inverse = Matrix(fields["inverse"])
+        constraints = fields.get("constraints")
+        if constraints is not None:
+            if any(c["type"] == "IK" for c in constraints):
+                raise ValueError("IK requires a pose bone")
+            rig._check_constraints(constraints)
+            rig._apply_constraints(obj, constraints)
         write(obj, OBJECT, fields)
         if obj.type == "MESH":
-            apply_modifiers(obj, fields.get("modifiers"))
+            stack = fields.get("modifiers")
+            if any(spec.get("kind") == "NODES" and "group/" + spec.get("group", "") in self.failures
+                   for spec in (stack or [])):
+                raise ValueError("Geometry Nodes group failed validation. Kept local modifiers.")
+            apply_modifiers(obj, stack)
         if fields.get("collections"):
             collections = set()
             for name in fields["collections"]:
@@ -509,9 +715,10 @@ class Scene:
         scene = self.scene()
         objects = {self.identify(o): o for o in scene.objects if local(o)}
         # Create data-blocks first, then resolve references and copy their contents.
-        phases = ("object", "parent", "texture", "group", "material", "slots", "mesh",
+        phases = ("object", "texture", "group", "material", "parent", "slots", "mesh",
                   "lattice", "curve_slots", "curve", "font", "ink_slots", "pencil",
-                  "light", "emitter", "camera", "world", "rig", "skin", "multires", "anim")
+                  "light", "emitter", "camera", "world", "rig", "skin", "multires", "physics", "anim",
+                  "notes", "scene")
         by_type = {phase: [] for phase in phases}
         for topic in sorted(touched):
             kind, _, key = topic.partition("/")
@@ -519,9 +726,34 @@ class Scene:
             if kind in by_type:
                 by_type[kind].append((topic, key, state.get(topic)))
         by_type["parent"] = by_type["object"]
+        skins, blocked = self.stage(scene, objects, state, previous, by_type)
         for phase in phases:
+            if phase == "group":
+                if by_type[phase]:
+                    for topic, name, fields in by_type["material"]:
+                        try:
+                            if fields and not bpy.data.materials.get(block_name(name)):
+                                bpy.data.materials.new(name)
+                        except APPLY_ERRORS as exc:
+                            self.failures[topic] = str(exc)
+                    nodegroups.apply_all(by_type[phase], self.failures)
+                continue
             for topic, key, values in by_type[phase]:
+                if topic in blocked:
+                    continue
                 try:
+                    if phase == "physics":
+                        if key in objects and objects[key].type == "MESH" and (values or previous.get(topic)):
+                            # An incoming rigid body does not own pre-existing cloth, or vice versa.
+                            current = physics.capture(objects[key]) or {}
+                            managed = self.managed_physics.get(key, set())
+                            desired = dict(values or {"rigid": None})
+                            for kind, item in current.items():
+                                if item and kind not in managed and not desired.get(kind):
+                                    desired[kind] = item
+                            physics.apply(objects[key], desired)
+                            self.managed_physics[key] = {k for k, v in (values or {}).items() if v}
+                        continue
                     if phase in ("skin", "multires", "rig"):
                         if key in objects:
                             target = objects[key]
@@ -540,24 +772,32 @@ class Scene:
                             raise ValueError("Animation target missing")
                         continue
                     if values is None:
-                        if phase == "object" and key in objects:
-                            obj = objects.pop(key)
-                            # Keep a recoverable data-block, never delete from disk or other scenes.
-                            self.unlinked[key] = (obj.session_uid, obj.use_fake_user)
-                            obj.use_fake_user = True
-                            for col in obj.users_collection:
-                                if col == scene.collection or (local(col) and
-                                        col in scene.collection.children_recursive[:]):
-                                    col.objects.unlink(obj)
                         continue
                     if phase == "object":
-                        self.resolve(scene, key, values, objects)
+                        self.resolve(scene, key, values, objects, state)
+                    elif phase == "scene":
+                        self.apply_shared(scene, key, values, objects)
+                    elif phase == "notes":
+                        if self.share_notes and key == "Notes":
+                            shared.apply_notes(values, self.backup_notes)
+                            self.backup_notes = False
+                    elif phase == "mesh":
+                        self.apply_block(phase, block_name(key), values, previous.get(topic), skins.get(key))
+                    elif phase == "camera":
+                        camera = bpy.data.cameras[block_name(key)]
+                        if local(camera):
+                            focus = objects.get(values.get("focus"))
+                            if values.get("focus") and not focus:
+                                raise ValueError("Missing focus object")
+                            if camera.dof.focus_object != focus:
+                                camera.dof.focus_object = focus
+                            self.apply_block(phase, key, values, previous.get(topic))
                     elif phase == "parent":
                         if topic not in self.failures:
                             self.apply_object(objects[key], values, objects, scene)
                     else:
                         self.apply_block(phase, block_name(key), values, previous.get(topic))
-                except (KeyError, AttributeError, RuntimeError, TypeError, ValueError, IndexError) as exc:
+                except APPLY_ERRORS as exc:
                     self.failures[topic] = str(exc) or "Unsupported change"
         bpy.context.view_layer.update()
 
@@ -578,15 +818,10 @@ class Scene:
             return owner.node_tree
         return owner
 
-    def apply_block(self, kind, name, values, previous):
+    def apply_block(self, kind, name, values, previous, skin=None):
         if kind == "texture":
             if self.share_textures:
                 textures.apply(name, values, previous)
-        elif kind == "group":
-            group = bpy.data.node_groups.get(name)
-            if not local(group) or group.type != "SHADER":
-                raise ValueError("Missing editable shader group")
-            shaders.apply_tree(group, values)
         elif kind == "material":
             mat = bpy.data.materials.get(name) or bpy.data.materials.new(name)
             if not local(mat):
@@ -628,7 +863,7 @@ class Scene:
                     elif slots[i] != mat:
                         slots[i] = mat
             else:
-                mesh.apply(data, values, previous=previous)
+                mesh.apply(data, values, previous=previous, skin=skin)
         elif kind == "camera":
             camera = bpy.data.cameras[name]
             if local(camera):

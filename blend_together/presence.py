@@ -34,7 +34,10 @@ def editor_key(space):
         return None
     names = [space.type, block.name]
     if space.type == "NODE_EDITOR":
-        names.extend((space.tree_type, getattr(space.id, "name", "")))
+        names.append(space.tree_type)
+        if getattr(block, "is_embedded_data", True):
+            owner = space.id
+            names.extend((type(owner).__name__, getattr(owner, "name", "")))
     return hashlib.sha256("\0".join(names).encode()).hexdigest()[:32]
 
 
@@ -83,23 +86,38 @@ def editor_position(space, region, payload, scale, *, mouse=False):
     return None
 
 
-def view_pose(rv, eye):
+def view_pose(rv, eye, space=None):
     rotation = rv.view_matrix.inverted().to_quaternion().normalized()
     distance = max(0.001, float(rv.view_distance))
     if rv.view_perspective == "CAMERA":
         focus = Vector(eye) + rotation @ Vector((0, 0, -distance))
     else:
         focus = rv.view_location
-    return dict(rotation=list(rotation), distance=distance, focus=list(focus),
-                ortho=not rv.is_perspective)
+    result = dict(rotation=list(rotation), distance=distance, focus=list(focus),
+                  ortho=not rv.is_perspective)
+    if rv.view_perspective == "CAMERA":
+        camera = getattr(space, "camera", None) or bpy.context.scene.camera
+        if camera and camera.type == "CAMERA":
+            result["lens"] = max(1.0, min(250.0, camera.data.lens))
+            if camera.data.type == "ORTHO":
+                result["distance"] = camera.data.ortho_scale * result["lens"] / 72
+    elif space:
+        result["lens"] = space.lens
+    return result
 
 
-def align(rv, pose):
+def align(rv, pose, space=None):
     # Called only by the explicit 'Match view' button. Exit local camera
     # framing first, so even Lock Camera to View cannot move the scene camera.
     if rv.lock_rotation or "rotation" not in pose:
         raise ValueError("This view is locked or unavailable")
     rv.view_perspective = "ORTHO" if pose["ortho"] else "PERSP"
+    if "lens" in pose:
+        if space is None:
+            space = next((a.spaces.active for a in bpy.context.screen.areas
+                          if a.type == "VIEW_3D" and a.spaces.active.region_3d == rv), None)
+        if space:
+            space.lens = pose["lens"]
     rv.view_rotation = Quaternion(pose["rotation"]).normalized()
     rv.view_location = pose["focus"]
     rv.view_distance = pose["distance"]
@@ -172,7 +190,7 @@ class BT_OT_match_view(bpy.types.Operator):
         try:
             if space.lock_object or space.lock_cursor or space.region_quadviews:
                 raise ValueError("Unlock the view and leave Quad View first")
-            align(space.region_3d, ui.active.visuals.get(self.peer, {}))
+            align(space.region_3d, ui.active.visuals.get(self.peer, {}), space)
         except (ValueError, RuntimeError) as exc:
             self.report({"WARNING"}, str(exc))
             return {"CANCELLED"}
@@ -191,7 +209,7 @@ class Tracker:
     def __init__(self, room):
         self.room = room
         self.next_sample = self.next_watch = 0
-        self.last_draw = None
+        self.last_draw = self.sharing = None
         self.closed = False
         self.mouse = None
         self.view = None
@@ -259,17 +277,24 @@ class Tracker:
                 self.cached = (key, now + 0.25, raw)
             if settings.share_view and "eye" in raw:
                 result.update(eye=raw["eye"], corners=raw["corners"])
-                result.update(view_pose(rv, raw["eye"]))
+                result.update(view_pose(rv, raw["eye"], area.spaces.active))
             if xy is not None and "point" in raw:
                 result.update(point=raw["point"], hit=raw["hit"])
         return result
 
     def update(self, settings):
-        if bpy.app.background or self.closed:
+        if self.closed:
             return
         now = time.monotonic()
         wm = bpy.context.window_manager
-        if wm.is_interface_locked or bpy.app.is_job_running("RENDER"):
+        sharing = (settings.share_view, settings.share_pointer)
+        paused = bpy.app.background or wm.is_interface_locked or bpy.app.is_job_running("RENDER")
+        if paused or sharing != self.sharing:
+            self.room.visual = {}
+            self.cached = None
+            self.next_sample = 0
+            self.sharing = sharing
+        if paused:
             return
         changed = (self.room.visual_revision, settings.show_views, settings.show_pointers)
         if changed != self.last_draw:

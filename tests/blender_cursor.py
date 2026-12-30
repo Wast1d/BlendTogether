@@ -44,6 +44,30 @@ def test_editors():
         target.name = "Local block"
 
 
+def test_context_and_lens():
+    ctx = bpy.context
+    material, world = ctx.object.active_material, ctx.scene.world
+    world.name = material.name
+
+    def editor(owner, tree):
+        return SimpleNamespace(type="NODE_EDITOR", tree_type=tree.bl_idname, id=owner, edit_tree=tree)
+
+    assert presence.editor_key(editor(material, material.node_tree)) != presence.editor_key(
+        editor(world, world.node_tree))
+    group = bpy.data.node_groups.new("Shared", "ShaderNodeTree")
+    assert presence.editor_key(editor(material, group)) == presence.editor_key(editor(material.copy(), group))
+    space = next(a.spaces.active for a in ctx.screen.areas if a.type == "VIEW_3D")
+    camera = ctx.scene.camera
+    camera.data.lens = 18
+    ctx.view_layer.update()
+    world = camera.matrix_world.copy()
+    source = SimpleNamespace(view_matrix=world.inverted(), view_distance=10,
+                             view_perspective="CAMERA", is_perspective=True)
+    pose = presence.view_pose(source, list(world.translation))
+    presence.align(space.region_3d, pose, space)
+    assert space.lens == 18 and camera.matrix_world == world
+
+
 def test_observer():
     ctx = bpy.context
     room = SimpleNamespace(adapter=scene.Scene(ctx.scene))
@@ -75,6 +99,9 @@ def test_observer():
         assert "point" not in room.tracker.sample({win: window}, settings)
         settings.share_view = settings.share_pointer = False
         assert room.tracker.sample({win: window}, settings) == {}
+        room.visual = {"caret": [0, 0]}
+        room.tracker.update(settings)
+        assert not room.visual
     finally:
         room.tracker.close()
         ui.active = None
@@ -84,6 +111,7 @@ assert bpy.app.background
 register()
 try:
     test_editors()
+    test_context_and_lens()
     test_observer()
 finally:
     unregister()

@@ -21,9 +21,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import suppress
 
-PROTOCOL = 2
+PROTOCOL = 3
 MAX_FRAME = 64 * 1024 * 1024
 MAX_STATE = MAX_FRAME - 64 * 1024  # reserve room for welcome and peer metadata
 MAX_PEERS = 32
@@ -113,6 +114,10 @@ def check_visual(data):
                     and 0.000001 <= distance <= 1e10 and type(data.get("ortho")) is bool):
                 raise ProtocolError("Invalid view pose")
             valid.update(("rotation", "focus", "distance", "ortho"))
+            if "lens" in data:
+                if type(data["lens"]) not in (int, float) or not 1 <= data["lens"] <= 250:
+                    raise ProtocolError("Invalid view lens")
+                valid.add("lens")
     if "point" in keys:
         if not vector(data["point"], 3) or type(data.get("hit")) is not bool:
             raise ProtocolError("Invalid world pointer")
@@ -149,6 +154,7 @@ class Peer:
         self.name = name
         self.writer = writer
         self.presence = None
+        self.presence_at = 0
         self.flushing = None
 
     def send(self, data):
@@ -181,6 +187,7 @@ class Room:
         if not token:
             raise ValueError("A room token is required")
         self.token = token.encode("utf-8")
+        self.room_id = secrets.token_hex(16)
         self.version = None
         self.revision = 0
         self.connections = 0
@@ -218,6 +225,8 @@ class Room:
         peer = Peer(string(hello.get("name"), 64), writer)
         peer.send(frame({
             "type": "welcome",
+            "room": self.room_id,
+            "seed": not self.peers and not self.revision,
             "client": peer.id,
             "revision": self.revision,
             "state": self.state,
@@ -227,6 +236,8 @@ class Room:
         self.peers[peer.id] = peer
         self.announce()
         for other in self.peers.values():
+            if time.monotonic() - other.presence_at > 8:
+                other.presence = None
             if other.presence:
                 peer.send(other.presence)
         return peer
@@ -289,6 +300,7 @@ class Room:
                 "mode": string(message.get("mode"), 32, empty=True),
                 "visual": check_visual(message.get("visual", {})),
             })
+            peer.presence_at = time.monotonic()
             self.broadcast(peer.presence, exclude=peer)
             return
         if message.get("type") != "patch":

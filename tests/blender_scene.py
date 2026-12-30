@@ -49,8 +49,7 @@ def test_scene():
     adapter.apply(first, ["object/Cube"], {})
     assert scene_data.objects["Cube"] == cube and not cube.use_fake_user
     cube.shape_key_add(name="Basis")
-    adapter.capture({}, full=True)
-    assert "mesh/Cube" in adapter.warnings
+    assert adapter.capture({}, full=True)["mesh/Cube"]["shape_layout"] == ["Basis"]
     cube.shape_key_clear()
     assert "mesh/Cube" in adapter.capture({}, full=True)
     for ip in ("0.0.0.0", "224.0.0.1", "8.8.8.8", "localhost"):

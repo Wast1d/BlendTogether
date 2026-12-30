@@ -62,7 +62,9 @@ def seed():
         mat = bpy.data.materials.new(name)
         bpy.data.materials.create_gpencil_data(mat)
         ink = mat.grease_pencil
-        ink.show_stroke = ink.show_fill = True
+        for prop in ("show_stroke", "show_fill"):
+            if prop in ink.bl_rna.properties:
+                setattr(ink, prop, True)
         ink.color = (0.25, 0.125, 0, 1)
         ink.fill_color = (1, 0.75, 0.125, 1)
         data.materials.append(mat)
@@ -88,7 +90,11 @@ def run():
     assert offsets(data) == [0] and data.layers["Ink"].opacity == 0.75
     assert lines(data)[0].material_index == 1
     ink = data.materials[1].grease_pencil
-    assert ink and ink.show_fill and tuple(ink.fill_color) == (1, 0.75, 0.125, 1)
+    assert ink and tuple(ink.fill_color) == (1, 0.75, 0.125, 1)
+    if "show_fill" in ink.bl_rna.properties:
+        assert getattr(ink, "show_fill")
+    else:
+        assert ink.is_fill_visible
     bpy.ops.object.select_all(action="DESELECT")
     obj.select_set(True)
     bpy.context.view_layer.objects.active = obj
