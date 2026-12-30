@@ -2,6 +2,7 @@ name: Blender compatibility
 
 on:
   push:
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
   schedule:
@@ -62,7 +63,7 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=3 update
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
-            xz-utils libgl1 libegl1 libvulkan1 libsm6 libx11-6 libxext6 libxi6 \
+            xz-utils openssl libgl1 libegl1 libvulkan1 libsm6 libx11-6 libxext6 libxi6 \
             libxrender1 libxfixes3 libxrandr2 libxcursor1 libxinerama1 libxxf86vm1 \
             libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libdbus-1-3 \
             libfontconfig1 libpulse0 libasound2t64
@@ -81,5 +82,13 @@ jobs:
         run: blender -b --factory-startup --online-mode --python-exit-code 1 --python tests/blender_shaders.py
       - name: Scene
         run: blender -b --factory-startup --online-mode --python-exit-code 1 --python tests/blender_scene.py
+      - name: Native sculpting, scene tools, rigging, textures and animation
+        run: |
+          for test in sculpt brush tools rig textures animation; do
+            blender -b --factory-startup --online-mode --python-exit-code 1 --python "tests/blender_$test.py"
+          done
       - name: Two simultaneous Blender clients
-        run: python tests/duet.py "$RUNNER_TEMP/blender/blender"
+        run: |
+          for peer in blender_peer.py blender_advanced.py blender_surface_peer.py; do
+            python tests/duet.py "$RUNNER_TEMP/blender/blender" "$peer"
+          done

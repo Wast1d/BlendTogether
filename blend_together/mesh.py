@@ -106,8 +106,8 @@ def _owners(mesh):
         raise ValueError("Mesh requires editable base geometry outside Edit Mode")
     owners = [ob for ob in bpy.data.objects if ob.type == "MESH" and ob.data == mesh]
     for ob in owners:
-        if ob.use_dynamic_topology_sculpting or any(m.type == "MULTIRES" for m in ob.modifiers):
-            raise ValueError("Dynamic topology and Multires are not supported")
+        if ob.use_dynamic_topology_sculpting:
+            raise ValueError("Publish Dyntopo or leave Sculpt Mode to send the new topology")
     return owners
 
 
@@ -292,11 +292,13 @@ def _build(mesh, counts, indices, positions):
 def _check_topology_change(mesh, owners):
     if any(ob.mode != "OBJECT" for ob in owners):
         raise ValueError("Return to Object Mode to receive topology changes")
+    if any(m.type == "MULTIRES" for ob in owners for m in ob.modifiers):
+        raise ValueError("Cannot change topology underneath Multires grids")
     if (mesh.has_custom_normals or len(mesh.skin_vertices)
             or any(ob.vertex_groups for ob in owners)):
         raise ValueError("Topology replacement would discard local mesh data")
     for attr in mesh.attributes:
-        if (not attr.is_required and not attr.name.startswith(".select_")
+        if (not attr.is_required and not attr.name.startswith((".select_", ".uv_select_"))
                 and not _supported(attr.name, attr.domain, attr.data_type)):
             raise ValueError(f"Topology replacement would discard {attr.name}")
 

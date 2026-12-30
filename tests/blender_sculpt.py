@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run native Dyntopo and Multires operators in a factory background instance."""
+
+from pathlib import Path
+import sys
+import bpy
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from blend_together import mesh, scene, sculpt
+
+
+def flood(obj):
+    # Background Blender needs a real undo stack before sculpt operators.
+    bpy.ops.ed.undo_push(message="Before dynamic sculpt")
+    bpy.ops.object.mode_set(mode="SCULPT")
+    assert bpy.ops.sculpt.dynamic_topology_toggle() == {"FINISHED"}
+    assert obj.use_dynamic_topology_sculpting
+    context = bpy.context
+    context.tool_settings.sculpt.detail_type_method = "CONSTANT"
+    context.tool_settings.sculpt.constant_detail_resolution = 7
+    area = next(a for a in context.screen.areas if a.type == "VIEW_3D")
+    region = next(r for r in area.regions if r.type == "WINDOW")
+    with context.temp_override(area=area, region=region):
+        assert bpy.ops.sculpt.detail_flood_fill() == {"FINISHED"}
+
+
+def test_dynamic():
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2)
+    obj = bpy.context.object
+    replica = obj.data.copy()
+    adapter = scene.Scene(bpy.context.scene)
+    key = "mesh/" + obj.data.name
+    before = adapter.capture({}, full=True)
+    flood(obj)
+    pending = adapter.capture(before, full=True)
+    assert pending[key] == before[key] and key in adapter.warnings
+    sculpt.finish_dyntopo(obj)
+    after = adapter.capture(pending)
+    assert len(obj.data.vertices) > 42 and after[key] != before[key]
+    mesh.apply(replica, after[key], before[key])
+    assert mesh.capture(replica) == after[key]
+    print("Dyntopo checkpoint", len(replica.vertices), "vertices", flush=True)
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def test_multires():
+    bpy.ops.mesh.primitive_cube_add()
+    obj = bpy.context.object
+    target = bpy.data.objects.new("Other sculpt", obj.data.copy())
+    bpy.context.scene.collection.objects.link(target)
+    mod = obj.modifiers.new("Detail", "MULTIRES")
+    for _ in range(3):
+        assert bpy.ops.object.multires_subdivide(modifier=mod.name) == {"FINISHED"}
+    points = sculpt._coords(obj)
+    points[0, 0] += 0.125
+    points[290, 2] += 0.25
+    sculpt.reshape(obj, mod, points)
+    mod.levels = 1
+    state = sculpt.capture(obj)
+    assert state["topology"][1:] == [3, len(points)]
+    bpy.ops.object.mode_set(mode="SCULPT")
+    assert sculpt.capture(obj) == state
+    bpy.ops.object.mode_set(mode="OBJECT")
+    selection = bpy.context.selected_objects[:]
+    sculpt.apply(target, state)
+    assert bpy.context.active_object == obj and selection == bpy.context.selected_objects[:]
+    copy = sculpt.modifier(target)
+    assert copy.total_levels == 3 and copy.levels == 1
+    assert len(target.data.vertices) == 8
+    assert np.allclose(points, sculpt._surface(target, copy), atol=2e-6)
+    points[100, 1] -= 0.15
+    mod.levels = 3
+    sculpt.reshape(obj, mod, points)
+    sculpt.apply(target, sculpt.capture(obj))
+    assert np.allclose(points, sculpt._coords(target), atol=2e-6)
+    for invalid in ({"p:0": "not a block"}, {"topology": [[], 12, 1]}):
+        try:
+            sculpt.apply(target, state | invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid surface accepted")
+    assert not any(o.name.startswith(".BlendTogether") for o in bpy.data.objects)
+    print("Multires reshape and sculpt-mode capture passed", flush=True)
+
+
+if __name__ == "__main__":
+    test_dynamic()
+    test_multires()

@@ -14,22 +14,26 @@ import bpy
 from . import mesh, scene, sync, wire
 
 
-def address(value):
+def address(value, fingerprint=""):
     ip = ipaddress.IPv4Address(value.strip())
     if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
         raise ValueError("Choose a specific loopback, LAN or VPN IPv4 address")
-    if not (ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10")):
-        raise ValueError("Direct public IPs are disabled. Use a private VPN.")
+    if ip.is_reserved or int(ip) < (1 << 24):
+        raise ValueError("Invalid host address")
+    if not (ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10") or fingerprint):
+        raise ValueError("Use a pinned TLS invitation for public connections")
     return str(ip)
 
 
 class Host:
-    def __init__(self, ip, port, token):
+    def __init__(self, ip, port, token, tls=False):
         self.log = tempfile.TemporaryFile()
+        self.fingerprint = ""
+        self.tls = tls or not ipaddress.ip_address(ip).is_loopback
         try:
             self.process = subprocess.Popen(
                 [sys.executable, "-I", "-u", str(Path(__file__).with_name("relay.py")),
-                 "--bind", ip, "--port", str(port), "--watch-stdin"],
+                 "--bind", ip, "--port", str(port), "--watch-stdin", *(["--tls"] if self.tls else [])],
                 stdout=self.log, stderr=subprocess.STDOUT, stdin=subprocess.PIPE,
                 env={**os.environ, "BLEND_TOGETHER_TOKEN": token},
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -46,7 +50,15 @@ class Host:
         line = self.log.read(65536).decode(errors="replace").strip()
         if exited:
             raise ConnectionError(line or "Relay failed to start")
-        return any(s.startswith("READY ") for s in line.splitlines())
+        for status in line.splitlines():
+            if status.startswith("READY "):
+                parts = status.split()
+                if self.tls:
+                    if len(parts) != 3 or len(parts[2]) != 64:
+                        raise ConnectionError("Missing server certificate")
+                    self.fingerprint = parts[2]
+                return True
+        return False
 
     def close(self):
         self.process.stdin.close()
@@ -60,15 +72,18 @@ class Host:
 
 
 class Session:
-    def __init__(self, ip, port, name, token, host=False, interval=0.2):
+    def __init__(self, ip, port, name, token, host=False, interval=0.2,
+                 share_textures=False, fingerprint="", tls=False):
         if not bpy.app.online_access:
             raise RuntimeError("Enable Allow Online Access in Preferences > System")
         if bpy.context.mode != "OBJECT":
             raise RuntimeError("Start a session in Object Mode")
         if not name.strip() or not token.strip():
             raise ValueError("Enter a display name and room token")
-        self.ip, self.port, self.name, self.token = address(ip), port, name.strip(), token
-        self.adapter = scene.Scene(bpy.context.scene)
+        self.fingerprint = "" if host else fingerprint
+        self.ip, self.port, self.name, self.token = address(ip, self.fingerprint), port, name.strip(), token
+        self.adapter = scene.Scene(bpy.context.scene, share_textures)
+        self.last_frame = bpy.context.scene.frame_current_final
         self.interval = interval
         self.started = time.monotonic()
         self.next_capture = self.next_full = 0
@@ -81,7 +96,7 @@ class Session:
         self.backlog = 0
         self.link = None
         self.deferred = {}
-        self.host = Host(self.ip, port, token) if host else None
+        self.host = Host(self.ip, port, token, tls) if host else None
 
     def close(self):
         if self.link:
@@ -98,11 +113,24 @@ class Session:
         if self.replica:
             for msg in messages:
                 if msg["type"] == "patch":
-                    for topic in msg["changes"].keys() | msg["remove"].keys():
+                    for topic in msg["changes"].keys() | msg["remove"].keys() | set(msg["drop"]):
+                        self.adapter.refresh.add(topic)
                         if topic.startswith("mesh/"):
                             self.adapter.dirty.add(topic[5:])
             self.adapter.dirty.update(k[5:] for k in self.deferred if k.startswith("mesh/"))
+            self.adapter.refresh.update(self.deferred)
             current = self.adapter.capture(self.observed, full=full)
+            # Timeline evaluation isn't a new edit to every animated transform.
+            frame = bpy.context.scene.frame_current_final
+            if frame != self.last_frame:
+                for key in current:
+                    if key.startswith("anim/"):
+                        _, domain, name = key.split("/", 2)
+                        for section in (domain.removesuffix("_tree"), "rig" if domain == "object" else ""):
+                            target = section + "/" + name
+                            if target in current and target in self.observed:
+                                self.observed[target] = current[target]
+                self.last_frame = frame
             for key, base in list(self.deferred.items()):
                 if self.busy(key):
                     continue
@@ -144,6 +172,7 @@ class Session:
                 touched.remove(key)
         if touched:
             self.adapter.apply(self.replica.wanted, touched, self.observed)
+            self.adapter.refresh.update(touched)
             for key in touched:
                 if key.startswith(("mesh/", "slots/")):
                     self.adapter.dirty.add(key.partition("/")[2])
@@ -160,11 +189,25 @@ class Session:
         kind, _, name = key.partition("/")
         if kind in ("slots", "mesh"):
             data = bpy.data.meshes.get(name)
-            if data and data.is_editmode:
+            if data and (data.is_editmode or any(
+                    o.data == data and (o.use_dynamic_topology_sculpting or
+                    (o.mode != "OBJECT" and any(m.type == "MULTIRES" for m in o.modifiers)))
+                    for o in bpy.data.objects if o.type == "MESH")):
                 return True
             if data and kind == "mesh" and self.replica.wanted.get(key, {}).get("topology") != (
                     self.observed.get(key, {}).get("topology")):
                 return any(o.data == data and o.mode != "OBJECT" for o in bpy.data.objects)
+        if kind in {"rig", "skin", "multires"}:
+            if kind == "multires" and bpy.context.mode != "OBJECT":
+                return True
+            if kind == "rig" and bpy.context.mode != "OBJECT":
+                if self.replica.wanted.get(key, {}).get("rest") != self.observed.get(key, {}).get("rest"):
+                    return True
+            for obj in bpy.context.scene.objects:
+                if self.adapter.ids.get(obj.session_uid) == name:
+                    return obj.mode not in (("OBJECT", "POSE") if kind == "rig" else ("OBJECT",))
+        if kind == "anim" and name.startswith("object/") and ("rig/" + name[7:]) in self.deferred:
+            return True
         if kind == "object":
             for obj in bpy.context.scene.objects:
                 if self.adapter.ids.get(obj.session_uid) == name and obj.mode != "OBJECT":
@@ -183,7 +226,10 @@ class Session:
             if self.host and not self.host.ready():
                 return
             version = ".".join(map(str, bpy.app.version[:2]))
-            self.link = wire.Channel(self.ip, self.port, self.name, self.token, version)
+            if self.host:
+                self.fingerprint = self.host.fingerprint
+            self.link = wire.Channel(self.ip, self.port, self.name, self.token, version,
+                                     **({"fingerprint": self.fingerprint} if self.fingerprint else {}))
         for msg in self.link.poll():
             kind = msg["type"]
             if kind == "error":

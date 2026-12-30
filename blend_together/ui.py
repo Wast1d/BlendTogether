@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import re
 import secrets
 import textwrap
 import time
@@ -10,6 +11,7 @@ from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup, WindowManager
 
+from . import sculpt, textures
 from .session import Session, address
 
 active = None
@@ -71,6 +73,9 @@ class BT_Settings(PropertyGroup):
     ip: StringProperty(name="IPv4", default="127.0.0.1", maxlen=15, options={"SKIP_SAVE"})
     port: IntProperty(name="Port", min=1024, max=65535, default=9045, options={"SKIP_SAVE"})
     token: StringProperty(name="Token", subtype="PASSWORD", maxlen=128, options={"SKIP_SAVE"})
+    fingerprint: StringProperty(name="TLS fingerprint", maxlen=64, options={"SKIP_SAVE"})
+    public_ip: StringProperty(name="Public IPv4", maxlen=15, options={"SKIP_SAVE"})
+    share_textures: BoolProperty(name="Share textures", default=True, options={"SKIP_SAVE"})
     interval: FloatProperty(name="Update interval", subtype="TIME", default=0.2,
                             min=0.08, max=3, precision=2, options={"SKIP_SAVE"})
 
@@ -88,8 +93,14 @@ class BT_OT_connect(Operator):
         box = self.layout.column(align=True)
         box.label(text=tr("Use a saved working copy.", "Travaillez sur une copie sauvegardée."), icon="INFO")
         box.label(text=tr("Shared edits change local data.", "Les éditions partagées modifient les données locales."))
-        box.label(text=tr("Only invite people you trust. Traffic is unencrypted.",
-                          "Réseau privé entre personnes de confiance. Flux en clair."))
+        box.label(text=tr("Keep the invitation secret. Only invite trusted artists.",
+                          "Invitation secrète, réservée aux personnes de confiance."))
+        cfg = context.window_manager.blend_together
+        if cfg.share_textures:
+            box.label(text=tr("Referenced shader images will be shared.",
+                              "Les images des shaders seront partagées."))
+        if self.host and not cfg.ip.startswith("127."):
+            box.prop(cfg, "public_ip", text=tr("Invite IP (optional)", "IP publique (facultatif)"))
         if self.host:
             box.label(text=tr("Host from this scene and generate a new token.",
                               "Héberger cette scène avec un nouveau jeton."))
@@ -104,7 +115,10 @@ class BT_OT_connect(Operator):
         cfg = context.window_manager.blend_together
         token = secrets.token_urlsafe(24) if self.host else cfg.token
         try:
-            active = Session(cfg.ip, cfg.port, cfg.nickname, token, self.host, cfg.interval)
+            if self.host and cfg.public_ip:
+                address(cfg.public_ip, "host")
+            active = Session(cfg.ip, cfg.port, cfg.nickname, token, self.host, cfg.interval,
+                             cfg.share_textures, cfg.fingerprint)
             if not bpy.app.timers.is_registered(tick):
                 bpy.app.timers.register(tick, first_interval=0.02)
         except Exception as exc:
@@ -142,7 +156,9 @@ class BT_OT_copy(Operator):
     def execute(self, context):
         if not active:
             return {"CANCELLED"}
-        context.window_manager.clipboard = f"bt1|{active.ip}|{active.port}|{active.token}"
+        ip = context.window_manager.blend_together.public_ip if active.fingerprint else ""
+        context.window_manager.clipboard = (
+            f"bt2|{ip or active.ip}|{active.port}|{active.fingerprint}|{active.token}")
         self.report({"INFO"}, tr("Invitation copied. Share privately.", "Invitation copiée. À transmettre en privé."))
         return {"FINISHED"}
 
@@ -155,14 +171,34 @@ class BT_OT_paste(Operator):
     def execute(self, context):
         cfg = context.window_manager.blend_together
         try:
-            scheme, ip, port, token = context.window_manager.clipboard.strip().split("|", 3)
-            ip, port = address(ip), int(port)
-            if scheme != "bt1" or not 1024 <= port <= 65535 or not 1 <= len(token) <= 128:
+            scheme, ip, port, pin, token = context.window_manager.clipboard.strip().split("|", 4)
+            ip, port = address(ip, pin), int(port)
+            if (not ip.startswith("127.") or pin) and not re.fullmatch(r"[a-f0-9]{64}", pin):
+                raise ValueError()
+            if scheme != "bt2" or not 1024 <= port <= 65535 or not 1 <= len(token) <= 128:
                 raise ValueError()
         except ValueError:
             self.report({"ERROR"}, tr("Invalid invitation", "Invitation invalide"))
             return {"CANCELLED"}
-        cfg.ip, cfg.port, cfg.token = ip, port, token
+        cfg.ip, cfg.port, cfg.token, cfg.fingerprint = ip, port, token, pin
+        return {"FINISHED"}
+
+
+class BT_OT_publish_sculpt(Operator):
+    bl_idname = "blend_together.publish_sculpt"
+    bl_label = "Publish sculpt and turn off Dyntopo"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        if not active or not context.active_object:
+            return {"CANCELLED"}
+        try:
+            sculpt.finish_dyntopo(context.active_object)
+        except (ValueError, RuntimeError) as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        active.adapter.dirty.add(context.active_object.data.name)
+        active.next_capture = 0
         return {"FINISHED"}
 
 
@@ -190,6 +226,7 @@ class BT_Panel:
             col.prop(cfg, "ip")
             col.prop(cfg, "port")
             col.prop(cfg, "interval", text=tr("Interval (s)", "Intervalle (s)"))
+            layout.prop(cfg, "share_textures", text=tr("Share textures", "Partager les textures"))
             if cfg.ip.startswith("127."):
                 note(layout, tr("Local only. For a team, enter your VPN IPv4 before hosting.",
                                 "Local uniquement. Pour un groupe, indiquez votre IPv4 VPN avant d’héberger."))
@@ -202,6 +239,8 @@ class BT_Panel:
             join.operator("blend_together.paste_invite", text=tr("Paste invitation", "Coller l’invitation"),
                           icon="PASTEDOWN")
             join.prop(cfg, "token", text=tr("Token", "Jeton"))
+            if not cfg.ip.startswith("127."):
+                join.prop(cfg, "fingerprint", text=tr("TLS pin", "Empreinte TLS"))
             row = join.row()
             row.enabled = bool(cfg.token) and bpy.app.online_access
             row.operator("blend_together.connect", text=tr("Join room", "Rejoindre le salon"),
@@ -214,6 +253,12 @@ class BT_Panel:
             label = tr("Syncing", "Synchronisation") if syncing else tr("Connected", "Connecté")
             box.label(text=f"{label}  ·  r{room.revision}", icon="TIME" if syncing else "CHECKMARK")
             box.label(text=f"{active.ip}  /  {active.port}")
+            if active.fingerprint:
+                box.label(text=tr("Encrypted · TLS", "Chiffré · TLS"), icon="LOCKED")
+            obj = context.active_object
+            if obj and obj.type == "MESH" and obj.use_dynamic_topology_sculpting:
+                box.operator("blend_together.publish_sculpt",
+                             text=tr("Publish and exit Dyntopo", "Publier et quitter Dyntopo"))
             if active.host and room.revision:
                 box.operator("blend_together.copy_invite", text=tr("Copy invitation", "Copier l’invitation"),
                              icon="COPYDOWN")
@@ -251,13 +296,15 @@ class BT_PT_nodes(BT_Panel, Panel):
     bl_space_type = "NODE_EDITOR"
 
 
-CLASSES = (BT_Settings, BT_OT_connect, BT_OT_leave, BT_OT_copy, BT_OT_paste, BT_PT_view, BT_PT_nodes)
+CLASSES = (BT_Settings, BT_OT_connect, BT_OT_leave, BT_OT_copy, BT_OT_paste,
+           BT_OT_publish_sculpt, BT_PT_view, BT_PT_nodes)
 
 
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     WindowManager.blend_together = PointerProperty(type=BT_Settings, options={"SKIP_SAVE"})
+    bpy.app.handlers.save_pre.append(textures.pack_dirty)
     bpy.app.handlers.load_pre.append(stop)
     bpy.app.handlers.depsgraph_update_post.append(mark_changes)
 
@@ -268,6 +315,7 @@ def unregister():
         bpy.app.timers.unregister(tick)
     bpy.app.handlers.depsgraph_update_post.remove(mark_changes)
     bpy.app.handlers.load_pre.remove(stop)
+    bpy.app.handlers.save_pre.remove(textures.pack_dirty)
     del WindowManager.blend_together
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

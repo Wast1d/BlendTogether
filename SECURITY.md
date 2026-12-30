@@ -1,6 +1,8 @@
 # Security and recovery
 
-BlendTogether 0.1 is intended for mutually trusted collaborators. A room token grants read and write access to everyone who knows it. The relay uses plaintext TCP, including the initial token and scene data. Use loopback for local testing and an encrypted private VPN outside a trusted local network. Bind only the intended interface. Keep the port behind your firewall. The manual server accepts an explicit bind address, so check it before starting.
+BlendTogether 0.2 is intended for mutually trusted collaborators. A room token grants read and write access to everyone who knows it. Network listeners require TLS 1.2 or newer. Clients compare the server certificate with the SHA-256 fingerprint in the invitation before transmitting the room token. Each relay launch generates a fresh self-signed certificate. Distribute invitations through a private, authenticated channel. Never accept a replacement invitation from an unknown sender.
+
+Localhost can still use plaintext. For network rooms, prefer an encrypted private VPN. Bind only the intended interface. TLS protects transport but does not prevent denial of service or malicious edits by authenticated peers. The add-on does not open firewall rules or forward router ports. Avoid exposing a persistent listener to the public internet.
 
 - Treat invitations like passwords. Anyone with one can edit data, disconnect clients through resource exhaustion or submit malformed content. A new hosted room creates a fresh token. Clear shared clipboards after use.
 - Use isolated project copies. Joining applies matching names in memory. Shared data-blocks and collections may also be used in other scenes. The extension cannot guarantee safe recovery through Blender undo.

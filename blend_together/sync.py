@@ -46,10 +46,13 @@ def merge(topic, base, local, remote, conflicts, geometry):
         return local
     # Deletion vs edit, concurrent creations and connectivity changes cannot
     # be composed field by field. The first accepted version stays visible.
-    is_mesh = topic.startswith("mesh/")
+    is_mesh = topic.startswith(("mesh/", "multires/"))
+    structural = ("topology",) if is_mesh else {
+        "texture": ("layout",), "skin": ("layout", "groups"), "rig": ("rest",)
+    }.get(topic.partition("/")[0], ())
     if (base is None or local is None or remote is None or
-            (is_mesh and (base.get("topology") != local.get("topology") or
-                          base.get("topology") != remote.get("topology")))):
+            any(base.get(k) != local.get(k) or base.get(k) != remote.get(k)
+                for k in structural)):
         conflicts.add(topic)
         return remote
     merged = remote.copy()

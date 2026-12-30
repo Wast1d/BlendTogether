@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "blend_together"
-version = "0.1.0"
+version = "0.2.0"
 name = "BlendTogether"
 tagline = "Edit objects, shader graphs and sculpted surfaces with your team"
 maintainer = "Wast1d"
@@ -11,7 +11,8 @@ blender_version_min = "4.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]
-network = "Host or join a live editing room on a trusted network"
+network = "Host or join a live editing room with trusted collaborators"
+files = "Create temporary TLS credentials when hosting a network room"
 
 [build]
 paths_exclude_pattern = ["__pycache__/", "*.pyc", "/.git/"]

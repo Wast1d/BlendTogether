@@ -111,10 +111,13 @@ def run():
         seed(cube)
     else:
         wait("ready", False)
-    session = Session("127.0.0.1", int(port), role, token, host, 0.08, share_textures=True)
+    pin = "" if host else (folder / "certificate").read_text()
+    session = Session("127.0.0.1", int(port), role, token, host, 0.08,
+                      share_textures=True, fingerprint=pin, tls=True)
     until("initial state", lambda: session.replica and session.replica.revision >= 1)
     verify(cube)
     if host:
+        (folder / "certificate").write_text(session.fingerprint)
         signal("ready")
         until("animation, pose, skin and paint from guest", lambda: edited(cube))
         # Change a separate tile after receiving the guest's stroke.

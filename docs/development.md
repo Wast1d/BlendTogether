@@ -7,7 +7,7 @@ Use a stock Blender 4.2+ executable with its bundled Python and NumPy. Standalon
 ```sh
 blender -b --factory-startup --offline-mode --command extension validate blend_together
 blender -b --factory-startup --offline-mode --command extension build --source-dir blend_together --output-dir .
-blender -b --factory-startup --offline-mode --command extension validate blend_together-0.1.0.zip
+blender -b --factory-startup --offline-mode --command extension validate blend_together-0.2.0.zip
 ```
 
 The archive is the installable artifact. GitHub source archives include the full project and have a different layout.
@@ -20,9 +20,13 @@ blender -b --factory-startup --online-mode --python-exit-code 1 --python tests/b
 blender -b --factory-startup --online-mode --python-exit-code 1 --python tests/blender_shaders.py
 blender -b --factory-startup --online-mode --python-exit-code 1 --python tests/blender_scene.py
 python tests/duet.py blender
+python tests/duet.py blender blender_advanced.py
+python tests/duet.py blender blender_surface_peer.py
 ```
 
-The duet uses loopback, two separate Blender processes with factory data and a supervised relay. It queues changes against the same revision, verifies that two edits within one position block and two edits to a single BSDF both survive, then checks object creation, parenting, renaming and unlinking. It changes coordinates through Blender's API in Sculpt Mode. Mouse input, perceived latency, GPU shading, interaction with unrelated add-ons and real WAN connections require separate evaluation.
+Also run the same headless command for blender_animation.py, blender_rig.py, blender_tools.py, blender_textures.py, blender_sculpt.py and blender_brush.py. The brush script uses native operator replay on Blender 4.4 and later. Older versions run native Dyntopo flood fill and Multires reshape without stroke replay. OpenSSL is needed for network hosting and TLS tests.
+
+Each duet uses loopback, two separate Blender processes with factory data and a supervised relay. The first queues changes against the same revision and tests merging, creation, parenting, renaming and unlinking. The advanced scenario exchanges a posed and skinned armature, keyframes and painted textures over TLS. The surface scenario exchanges an adaptive sculpt and multiresolution displacements. Mouse input, perceived latency, GPU shading, interaction with unrelated add-ons and real WAN connections require separate evaluation.
 
 The workflow checks Blender's official release directories for the highest stable patch of each series on Linux x64 and verifies the archive SHA-256 before extraction. Run `python scripts/fetch_blender.py --matrix` to see the current list. Keep the extension manifest open-ended and add feature guards and tests as Blender APIs evolve. A failing matrix job requires investigation before claiming support.
 
@@ -44,11 +48,12 @@ Write-Output $env:BLEND_TOGETHER_TOKEN
 python blend_together/relay.py --bind 127.0.0.1 --port 9045
 ```
 
-Set the bind IP to your private VPN interface for a remote team. Choose **Join room** on every client, including the first one. The first client seeds the room. Wait for revision 1 before inviting anyone else. Stop the relay to discard its in-memory state.
+For a remote team add `--tls` and set the bind IP to the intended VPN interface. Install OpenSSL on the host. A network listener refuses to start without TLS. The console prints `READY host:port fingerprint`. Assemble the private invitation as `bt2|IP|PORT|FINGERPRINT|TOKEN`. For plaintext loopback leave the fingerprint empty. Never publish or commit real invitations. Choose **Join room** on every client, including the first one. The first client seeds the room. Wait for revision 1 before inviting anyone else. Stop the relay to discard its in-memory state.
 
 ## Code map
 
-- `relay.py` handles admission, membership and ordered transactions. The first peer pins the Blender major.minor. A 4-byte big-endian size precedes each UTF-8 JSON frame.
+- `relay.py` handles protocol 2 admission, membership, ephemeral TLS and ordered transactions. The first peer pins the Blender major.minor. A 4-byte big-endian size precedes each UTF-8 JSON frame.
+- `sculpt.py` handles Dyntopo checkpoints and Multires reshaping. `animation.py` handles legacy and slotted Actions. `rig.py` handles armatures and skin data. `textures.py` validates and packs tiled texture pixels.
 - `wire.py` polls non-blocking sockets on Blender's timer. `session.py` owns the connection, optional child relay, sampling, edit deferral and presence.
 - `sync.py` separates the accepted and locally desired states. A stale patch is rejected and retried after three-way reconciliation. No network thread touches Blender data.
 - `scene.py` maps scene data and references. `mesh.py` validates topology and packed arrays. `shaders.py` maps built-in node types and selected RNA properties. `ui.py` registers the sidebar and lifecycle hooks.

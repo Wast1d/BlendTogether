@@ -2,12 +2,13 @@
 """Scene adapter. All data access happens on Blender's main thread."""
 
 import math
+import time
 import uuid
 
 import bpy
 from mathutils import Matrix
 
-from . import mesh, shaders
+from . import animation, mesh, rig, sculpt, shaders, textures
 
 OBJECT = ("rotation_mode", "location", "rotation_euler", "rotation_quaternion",
           "rotation_axis_angle", "scale", "color", "hide_render", "display_type",
@@ -34,7 +35,7 @@ MODIFIERS = {
 MOD_FLAGS = ("show_viewport", "show_render", "show_in_editmode")
 # Limit amplification from a single remote change. This is a trusted-team tool.
 LIMITS = {"levels": 4, "render_levels": 6, "segments": 64, "count": 128, "iterations": 100}
-DATA = {"MESH": "meshes", "LIGHT": "lights", "CAMERA": "cameras"}
+DATA = {"MESH": "meshes", "LIGHT": "lights", "CAMERA": "cameras", "ARMATURE": "armatures"}
 
 
 def plain(v):
@@ -112,7 +113,11 @@ def shader_groups(tree, result):
 
 
 class Scene:
-    def __init__(self, scene):
+    def __init__(self, scene, share_textures=False):
+        self.share_textures = share_textures
+        self.refresh = set()
+        self.pending_sculpts = set()
+        self.next_images = self.next_surface = 0
         self.uid = scene.session_uid
         self.ids = {}
         self.unlinked = {}
@@ -135,14 +140,98 @@ class Scene:
             self.ids[obj.session_uid] = key
         return self.ids[obj.session_uid]
 
+    def capture_extras(self, result, previous, objects, materials, groups, full):
+        now = time.monotonic()
+        images = {}
+
+        def keep(key):
+            if key in previous:
+                result[key] = previous[key]
+
+        def sample(key, fn, owner):
+            try:
+                value = fn(owner)
+                if value is not None:
+                    result[key] = value
+            except (ValueError, RuntimeError, TypeError, KeyError) as exc:
+                self.warnings[key] = str(exc)
+                keep(key)
+
+        def action(kind, name, owner):
+            if local(owner) and owner.animation_data:
+                sample(f"anim/{kind}/{name}", animation.capture, owner)
+
+        def graph(kind, owner):
+            if not owner or not local(owner):
+                return
+            tree = owner if kind == "group" else owner.node_tree
+            if kind not in ("group", "emitter"):
+                action(kind, owner.name, owner)
+            if tree:
+                action(kind + "_tree", owner.name, tree)
+                if self.share_textures:
+                    for node in tree.nodes:
+                        if node.bl_idname in ("ShaderNodeTexImage", "ShaderNodeTexEnvironment") and node.image:
+                            images[node.image.name] = node.image
+
+        for name, obj in objects.items():
+            action("object", name, obj)
+            if obj.type == "ARMATURE" and local(obj.data):
+                key = "rig/" + name
+                if obj.mode == "EDIT":
+                    keep(key)
+                else:
+                    sample(key, rig.capture, obj)
+            elif obj.type in ("CAMERA", "LIGHT"):
+                action(obj.type.lower(), obj.data.name, obj.data)
+                if obj.type == "LIGHT":
+                    graph("emitter", obj.data)
+            elif obj.type == "MESH" and local(obj.data):
+                action("keys", name, obj.data.shape_keys)
+                key, detail = "skin/" + name, "multires/" + name
+                if obj.data.is_editmode or obj.use_dynamic_topology_sculpting:
+                    keep(key)
+                    keep(detail)
+                    continue
+                if obj.vertex_groups or any(m.type == "ARMATURE" for m in obj.modifiers):
+                    if (full or key not in previous or key in self.refresh or
+                            obj.data.name in self.dirty or obj.mode == "WEIGHT_PAINT"):
+                        sample(key, rig.capture_skin, obj)
+                    else:
+                        keep(key)
+                if sculpt.modifier(obj):
+                    if (full or detail not in previous or detail in self.refresh or
+                            now >= self.next_surface and (obj.mode == "SCULPT" or obj.data.name in self.dirty)):
+                        sample(detail, sculpt.capture, obj)
+                    else:
+                        keep(detail)
+        if now >= self.next_surface:
+            self.next_surface = now + 0.6
+        for mat in materials.values():
+            graph("material", mat)
+        for group in groups.values():
+            graph("group", group)
+        graph("world", self.scene().world)
+        for name, image in images.items():
+            key = "texture/" + name
+            if full or key not in previous or key in self.refresh or (image.is_dirty and now >= self.next_images):
+                sample(key, textures.capture, image)
+            else:
+                keep(key)
+        if now >= self.next_images:
+            self.next_images = now + 0.8
+        self.refresh.clear()
+
     def capture(self, previous, full=False):
         scene = self.scene()
-        result, materials, groups = {}, {}, {}
+        result, materials, groups, objects = {}, {}, {}, {}
         self.warnings.clear()
-        for obj in scene.objects:
+        for obj in list(scene.objects):
             if not local(obj):
                 continue
-            key = "object/" + self.identify(obj)
+            name = self.identify(obj)
+            objects[name] = obj
+            key = "object/" + name
             fields = read(obj, OBJECT)
             fields.update(name=obj.name, kind=obj.type,
                           data=obj.data.name if obj.type in DATA else "")
@@ -158,7 +247,7 @@ class Scene:
             for slot in obj.material_slots:
                 if local(slot.material):
                     materials[slot.material.name] = slot.material
-            if obj.type not in DATA or not local(obj.data):
+            if obj.type not in DATA or obj.type == "ARMATURE" or not local(obj.data):
                 continue
             data = obj.data
             topic = obj.type.lower() + "/" + data.name
@@ -173,11 +262,17 @@ class Scene:
                 result[topic] = dict(read(data, CAMERA), dof=read(data.dof, DOF))
             else:
                 slots = "slots/" + data.name
-                if data.is_editmode:
+                if data.is_editmode or obj.use_dynamic_topology_sculpting:
+                    if obj.use_dynamic_topology_sculpting:
+                        self.pending_sculpts.add(data.name)
+                        self.warnings[topic] = "Publish Dyntopo to send this sculpt"
                     for part in (slots, topic):
                         if part in previous:
                             result[part] = previous[part]
                     continue
+                if data.name in self.pending_sculpts:
+                    self.dirty.add(data.name)
+                    self.pending_sculpts.discard(data.name)
                 result[slots] = {"names": [m.name if m else "" for m in data.materials]}
                 if not full and topic in previous and data.name not in self.dirty and obj.mode != "SCULPT":
                     result[topic] = previous[topic]
@@ -188,6 +283,7 @@ class Scene:
                     self.warnings[topic] = str(exc)
                     if topic in previous:
                         result[topic] = previous[topic]
+        self.capture_extras(result, previous, objects, materials, groups, full)
         self.dirty.clear()
         for name, mat in materials.items():
             result["material/" + name] = shaders.capture(mat)
@@ -282,8 +378,8 @@ class Scene:
         scene = self.scene()
         objects = {self.identify(o): o for o in scene.objects if local(o)}
         # Create data-blocks first, then resolve references and copy their contents.
-        phases = ("object", "parent", "group", "material", "slots", "mesh",
-                  "light", "emitter", "camera", "world")
+        phases = ("object", "parent", "texture", "group", "material", "slots", "mesh",
+                  "light", "emitter", "camera", "world", "rig", "skin", "multires", "anim")
         by_type = {phase: [] for phase in phases}
         for topic in sorted(touched):
             kind, _, key = topic.partition("/")
@@ -294,6 +390,23 @@ class Scene:
         for phase in phases:
             for topic, key, values in by_type[phase]:
                 try:
+                    if phase in ("skin", "multires", "rig"):
+                        if key in objects:
+                            target = objects[key]
+                            if phase == "skin":
+                                rig.apply_skin(target, values)
+                            elif phase == "multires":
+                                sculpt.apply(target, values)
+                            elif values is not None:
+                                rig.apply(target, values)
+                        continue
+                    if phase == "anim":
+                        target = self.animation_owner(key, objects)
+                        if target is not None:
+                            animation.apply(target, values)
+                        elif values is not None:
+                            raise ValueError("Animation target missing")
+                        continue
                     if values is None:
                         if phase == "object" and key in objects:
                             obj = objects.pop(key)
@@ -316,8 +429,28 @@ class Scene:
                     self.failures[topic] = str(exc) or "Unsupported change"
         bpy.context.view_layer.update()
 
+    @staticmethod
+    def animation_owner(key, objects):
+        kind, _, name = key.partition("/")
+        if kind in ("object", "keys"):
+            obj = objects.get(name)
+            if kind == "object" or obj is None:
+                return obj
+            return getattr(obj.data, "shape_keys", None)
+        tree = kind.endswith("_tree")
+        owner_type = kind.removesuffix("_tree")
+        table = {"camera": "cameras", "light": "lights", "emitter": "lights",
+                 "material": "materials", "group": "node_groups", "world": "worlds"}[owner_type]
+        owner = getattr(bpy.data, table).get(block_name(name))
+        if tree and owner and owner_type != "group":
+            return owner.node_tree
+        return owner
+
     def apply_block(self, kind, name, values, previous):
-        if kind == "group":
+        if kind == "texture":
+            if self.share_textures:
+                textures.apply(name, values, previous)
+        elif kind == "group":
             group = bpy.data.node_groups.get(name)
             if not local(group) or group.type != "SHADER":
                 raise ValueError("Missing editable shader group")
@@ -354,7 +487,8 @@ class Scene:
         elif kind == "light":
             light = bpy.data.lights[name]
             if local(light):
-                write(light, LIGHT, values)
+                write(light, ("type",), values)
+                write(bpy.data.lights[name], LIGHT, values)
         elif kind in ("world", "emitter"):
             block = bpy.data.worlds[name] if kind == "world" else bpy.data.lights[name]
             if local(block):

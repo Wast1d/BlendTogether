@@ -4,31 +4,42 @@
 
 Sculpt one side of a model while another artist works on its surface, lights or camera. BlendTogether is a self-hosted Blender extension. It runs a small room server from Blender, shows who is working on which object and exchanges edits over a private network. The extension requires no account or external Python packages.
 
-**0.1.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production.
+**0.2.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.2 uses protocol 2. Update the extension and relay together.
 
 ## First session
 
-1. Download **blend_together-0.1.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.1.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
+1. Download **blend_together-0.2.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.2.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
 2. Enable **Allow Online Access** under **Preferences → System**. Use the same Blender major and minor version on every machine, for example 5.3.x. Open separate copies of the same .blend with matching assets and names. Start in Object Mode.
 3. In the 3D Viewport or Shader Editor, press **N → Together**. Set a display name. The host enters their own private VPN IPv4 or trusted LAN IPv4, selects **Host a room** and then **Copy invitation**. For two instances on one computer, leave 127.0.0.1. If prompted by your firewall, allow only the intended private network.
 4. Send the invitation privately. Guests choose **Paste invitation → Join room**. Joining can replace matching objects, geometry and materials. Local-only objects are left alone. Check the people list and any skipped items.
 5. Try editing two different Principled BSDF inputs, or move a light while a teammate sculpts. Finish the stroke or transform to allow incoming changes. Return to Object Mode to share Edit Mode work or receive topology changes. Watch for pending edits and compare results before saving.
 6. Each participant saves their own file. **End room** closes the hosted server for everyone. Opening another file or leaving the active scene disconnects the session.
 
-The invitation contains a secret token. **Traffic is unencrypted.** Only connect to people and servers you trust. Use an encrypted private VPN across the internet. Never forward the relay port publicly. Every participant can change scene data and exhaust local resources. See [security and recovery](SECURITY.md).
+**Network rooms require TLS.** The host needs OpenSSL on PATH or Git for Windows. Guests use Blender's Python. Share each new invitation privately, including its secret and pinned certificate fingerprint. For a server behind a router, the optional invite IP changes only the address copied to the clipboard. The add-on does not configure routers. A private VPN is recommended. Localhost rooms can run without TLS. See [security and recovery](SECURITY.md).
+
+For a standalone server **all** artists choose Join room. The first client publishes the initial scene. Later clients receive the room state. The room owner provides an invitation containing the address each artist can reach.
 
 ## What travels
 
 | Area | Shared in this alpha | Local or unsupported |
 | --- | --- | --- |
-| Scene | Transforms, basic object parenting, collection membership, renames, additions and removals of meshes, cameras, lights and empties | Collection hierarchy, library overrides, constraints, rigging, keyframes, playback, simulation and render settings |
-| Mesh | Base geometry, connectivity, face material indices, UV coordinates, seams, color layers, sharp edges and creases | Shape keys, custom normals, weights, Multires, Dyntopo, live Edit Mode operations |
-| Sculpt | Vertex positions on fixed topology, sculpt mask and face sets | Brush settings, cursor, stroke history, multi-resolution displacement |
-| Shading | Common built-in shader nodes, links, input values, ramps, curves, layouts, material slots, existing group internals, world and light node trees | Image file transfer, painting texture pixels, new group interfaces, scripts, custom nodes, Geometry Nodes graphs |
+| Scene | Transforms, object parenting, collection membership, renames, addition and removal of meshes, cameras, lights, empties and armatures | Collection hierarchy, bone parenting, library overrides, object constraints, simulation and render settings |
+| Mesh | Base geometry, connectivity, face material indices, UV coordinates, seams, color layers, sharp edges and creases | Shape key geometry, custom normals and in-progress Edit Mode operations |
+| Sculpt | Fixed-topology positions, masks, face sets, Dyntopo checkpoints and Multires displacements | Active Dyntopo BMesh, custom brushes, stroke history and external Multires storage |
+| Shading | Built-in shader nodes, links, input values, ramps, curves, layouts, material slots, existing group internals, world and light node trees | New group interfaces, scripts, custom nodes, Geometry Nodes graphs |
+| Textures | Referenced still images, packed and generated images, painted pixels in 128 × 128 tiles | UDIM sets, sequences, movies, external file paths and multiview |
+| Rigging | Rest bones, parenting, poses, IK and common pose constraints, weight groups and Armature modifiers | Bone collections, rig scripts, arbitrary custom properties, mixed unsupported constraint stacks |
+| Animation | Active Action F-curves, including keyframes, interpolation and handles on supported object, bone, shape key, camera, light and shader properties | Drivers, NLA strips, modified or sampled curves, shared slots and playback synchronization |
 | Modifiers | Selected settings of Bevel, Mirror, Solidify, Subdivision Surface, Array, Smooth, Decimate, Triangulate and Weighted Normal on supported stacks | Mixed unsupported stacks, object references, arbitrary settings and high amplification settings |
 | Team | Display name, active object, mode and connection status | Chat, viewports, selection, matching undo histories and persistent accounts |
 
-Referenced images, existing groups and other dependencies need matching names on each computer. Pack assets into the starting file or distribute them separately. Object names establish identity on join. Coordinate creation and renaming to avoid collisions. Materials and meshes shared by multiple objects can affect other scenes that use them. Removing an object unlinks it on other peers and keeps its data-block with a fake user. Work in a single scene on isolated copies.
+## Working with detailed assets
+
+- **Dyntopo** uses a private sculpt mesh while active. Use **Publish and exit Dyntopo** to flush the geometry, or disable Dyntopo yourself. Only one person should change the topology of a given mesh at once.
+- **Multires** uses the finest evaluated surface and Blender's native reshape operation. Keep a single-user mesh with a standalone, internally stored Multires modifier. Complete the stroke and return to Object Mode on both ends for reliable exchange. Up to 8 levels and 2 million evaluated vertices are permitted. Destructive level removal stays local.
+- **Animation and rigs** use a channel per curve and a single rest skeleton per armature. Use visible, single-user rigs, return to Object Mode for rest and skin edits, and coordinate bone renames. Use matching shape keys, group interfaces and other dependencies. View playback and undo are local.
+- **Share textures** is on by default. It publishes supported images referenced by shared shader trees. Disable it before joining to skip sending and applying pixel edits. The server still sends shared data to every member. A first remote edit of an existing image makes a backup data-block and remaps users to a packed copy. Save locally painted source images yourself. Up to 4096 pixels per side for byte images, 2048 for floating-point images and 32 MiB encoded per image.
+- Object names establish identity on join. Coordinate creation and renaming to avoid collisions. Materials, images, collections and meshes can affect other scenes using them. Remote removal unlinks objects and keeps their data-blocks with a fake user. Work in a single scene on isolated copies.
 
 ## How concurrent editing works
 
