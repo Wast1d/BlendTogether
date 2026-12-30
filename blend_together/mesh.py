@@ -8,7 +8,7 @@ Selections, UV pinning, active layers and modifier output are local.
 
 from base64 import b64decode, b64encode
 from collections import OrderedDict
-from hashlib import sha256
+from hashlib import blake2b
 import zlib
 
 import bpy
@@ -48,7 +48,7 @@ _DOMAINS = ("POINT", "EDGE", "FACE", "CORNER")
 def _pack(raw):
     # Reuse compressed geometry between ticks. Never trust a peer-supplied digest.
     global _cache_bytes
-    key = sha256(raw).digest()
+    key = blake2b(raw, digest_size=24).digest()
     encoded = _cache.get(key)
     if encoded is not None:
         _cache.move_to_end(key)
@@ -134,6 +134,17 @@ def _topology_bytes(counts):
 def _indices(mesh, buffer, op):
     e = 2 * len(mesh.edges)
     n = len(mesh.loops)
+    if op == "foreach_get" and e and ".edge_verts" in mesh.attributes and (
+        not n or (".corner_vert" in mesh.attributes and ".corner_edge" in mesh.attributes)
+    ):
+        # Match Blender's exact C buffer formats to avoid Python conversions per
+        # index (on Windows, np.int32 can expose a C long instead of a C int).
+        mesh.attributes[".edge_verts"].data.foreach_get("value", buffer[:e].view("i"))
+        if n:
+            mesh.attributes[".corner_vert"].data.foreach_get("value", buffer[e:e+n].view("i"))
+            mesh.attributes[".corner_edge"].data.foreach_get("value", buffer[e+n:e+2*n].view("i"))
+            mesh.polygons.foreach_get("loop_start", buffer[e+2*n:].view("I"))
+        return
     for data, key, values in (
         (mesh.edges, "vertices", buffer[:e]),
         (mesh.loops, "vertex_index", buffer[e:e+n]),
