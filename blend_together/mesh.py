@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Synchronize Blender base meshes. All Blender calls must run on the main thread.
 
-Topology is an atomic field. Position blocks can be merged per vertex ONLY
-when all three states have identical topology. Attributes merge per layer.
+For identical topology, three-way merges compare position components and
+individual attribute channels. The wire format remains a flat dictionary.
 Selections, UV pinning, active layers and modifier output are local.
 """
 
@@ -22,6 +22,11 @@ _MAX_BYTES = 192 * 1024**2  # Total uncompressed payload per mesh.
 _CACHE_BYTES = 64 * 1024**2
 _cache = OrderedDict()
 _cache_bytes = 0
+# A separate bounded cache of original native columns. Keys are immutable
+# compressed strings emitted locally. No peer can install unverified bytes.
+_COLUMNS_BYTES = 64 * 1024**2
+_columns = OrderedDict()
+_columns_bytes = 0
 
 # Standard Blender attributes with a fixed domain and storage type.
 _STANDARD = {
@@ -66,6 +71,44 @@ def _pack(raw):
     return encoded
 
 
+def _remember(key, values):
+    global _columns_bytes
+    if values.nbytes < CHUNK * 4 or values.nbytes > _COLUMNS_BYTES or key in _columns:
+        return
+    size = values.nbytes + 512
+    size += sum(len(s) + 80 for s in key) if isinstance(key, tuple) else len(key)
+    if size > _COLUMNS_BYTES:
+        return
+    while _columns_bytes + size > _COLUMNS_BYTES:
+        _columns_bytes -= _columns.popitem(last=False)[1][1]
+    values.flags.writeable = False
+    _columns[key] = (values, size)
+    _columns_bytes += size
+
+
+def _cached(key, values):
+    entry = _columns.get(key)
+    if entry:
+        old = entry[0]
+        if old.dtype == values.dtype and old.shape == values.shape:
+            _columns.move_to_end(key)
+            return old
+    return None
+
+
+def _column(values, previous):
+    if values.nbytes < CHUNK * 4:
+        return _pack(values)
+    if type(previous) is str:
+        old = _cached(previous, values)
+        # Match the raw representation too, including the sign of zero.
+        if old is not None and np.array_equal(old.view("u1"), values.view("u1")):
+            return previous
+    packed = _pack(values)
+    _remember(packed, values)
+    return packed
+
+
 def _unpack(value, limit, exact=True):
     if not isinstance(value, str) or len(value) > limit * 2 + 128:
         raise ValueError("Invalid mesh block")
@@ -92,7 +135,7 @@ def merge_chunk(base, local, remote):
 
 
 def merge_positions(base, local, remote):
-    """Keep local edits to vertices untouched by the server, including all XYZ."""
+    """Different axes on a single vertex can be edited independently."""
     if None in (base, local, remote):
         return remote, True
     blocks = [_unpack(v, CHUNK * 12, exact=False) for v in (base, local, remote)]
@@ -101,9 +144,54 @@ def merge_positions(base, local, remote):
     a, b, c = (np.frombuffer(raw, "<f4").reshape(-1, 3) for raw in blocks)
     if not all(np.isfinite(v).all() for v in (a, b, c)):
         raise ValueError("Non-finite mesh positions")
-    changed = (c != a).any(axis=1)
-    overlap = changed & (a != b).any(axis=1) & (b != c).any(axis=1)
-    return _pack(np.where(changed[:, None], c, b)), bool(overlap.any())
+    return _merge_components(a, b, c, local, remote)
+
+
+def _merge_components(a, b, c, local, remote):
+    # Bound temporary masks for large UV and color buffers. Compare each
+    # scalar against the shared ancestor, keeping the server on a true tie.
+    result = None
+    conflict = False
+    step = 256 * 1024
+    for start in range(0, len(a), step):
+        region = slice(start, start + step)
+        old, ours, theirs = a[region], b[region], c[region]
+        different = (ours != old) & (ours != theirs)
+        if not different.any():
+            continue
+        taken = theirs != old
+        conflict |= bool((taken & different).any())
+        keep = different & ~taken
+        if keep.any():
+            if result is None:
+                result = c.copy()
+            np.copyto(result[region], ours, where=keep)
+    if result is None:
+        return remote, conflict
+    if np.array_equal(result, b):
+        return local, conflict
+    return _pack(result), conflict
+
+
+def merge_attribute(key, base, local, remote, counts):
+    """Merge a supported attribute on unchanged topology, including UV and color channels."""
+    _topology_bytes(counts)
+    layers = (base, local, remote)
+    if (not key.startswith("a:") or any(not isinstance(v, list) or len(v) != 3 or
+            not all(isinstance(s, str) for s in v) for v in layers)):
+        raise ValueError("Invalid mesh layer")
+    if not base[:2] == local[:2] == remote[:2]:
+        return remote, True
+    name = key[2:]
+    domain, kind = base[:2]
+    if not _supported(name, domain, kind):
+        raise ValueError("Unsupported mesh layer")
+    _, dtype, count, nbytes = _attr_layout(counts, domain, kind)
+    if _topology_bytes(counts) + 12 * counts[0] + nbytes > _MAX_BYTES:
+        raise ValueError("Mesh attributes exceed transfer limits")
+    a, b, c = (_decode_attribute(name, v[2], dtype, count, nbytes) for v in layers)
+    blob, conflict = _merge_components(a, b, c, local[2], remote[2])
+    return [domain, kind, blob], conflict
 
 
 def _owners(mesh, owner_index=None):
@@ -168,11 +256,12 @@ def _indices(mesh, buffer, op):
             getattr(data, op)(key, values)
 
 
-def _topology(mesh):
+def _topology(mesh, previous=None):
     counts = _counts(mesh)
     data = np.empty(_topology_bytes(counts) // 4, "<i4")
     _indices(mesh, data, "foreach_get")
-    return {"counts": counts, "data": _pack(data)}
+    prior = previous.get("data") if isinstance(previous, dict) else None
+    return {"counts": counts, "data": _column(data, prior)}
 
 
 def _attr_layout(counts, domain, kind):
@@ -181,18 +270,41 @@ def _attr_layout(counts, domain, kind):
     return prop, dtype, count, count * np.dtype(dtype).itemsize
 
 
+def _position_blocks(result, positions, previous):
+    stride = CHUNK * 3
+    if len(positions) <= stride:
+        result["p:0"] = _column(positions, previous.get("p:0"))
+        return
+    keys = [f"p:{i // stride}" for i in range(0, len(positions), stride)]
+    packed = tuple(previous.get(k) for k in keys)
+    old = _cached(packed, positions) if all(type(v) is str for v in packed) else None
+    if old is not None:
+        # One bulk comparison replaces one hash per block when only a few
+        # vertices moved. An edited tail block need not have CHUNK vertices.
+        diff = positions.view("u4") != old.view("u4")
+        result.update(zip(keys, packed))
+        if not diff.any():
+            return
+        changed = np.flatnonzero(np.logical_or.reduceat(diff, np.arange(0, len(diff), stride)))
+    else:
+        changed = range(len(keys))
+    for i in changed:
+        result[keys[i]] = _pack(positions[i*stride:(i+1)*stride])
+    _remember(tuple(result[k] for k in keys), positions)
+
+
 def capture(mesh, previous=None, owner_index=None):
-    """Return a JSON-safe, flat snapshot. Compression cache is content-addressed."""
+    """Read fresh native arrays. Only reuse compressed data after a byte comparison."""
     _owners(mesh, owner_index)
-    result = {"topology": _topology(mesh)}
+    previous = previous if isinstance(previous, dict) else {}
+    result = {"topology": _topology(mesh, previous.get("topology"))}
     counts = result["topology"]["counts"]
     positions = np.empty(3 * counts[0], "<f4")
     if len(positions):
         mesh.vertices.foreach_get("co", positions)
         if not np.isfinite(positions).all():
             raise ValueError("Non-finite mesh positions")
-        for start in range(0, counts[0], CHUNK):
-            result[f"p:{start // CHUNK}"] = _pack(positions[3*start:3*(start+CHUNK)])
+        _position_blocks(result, positions, previous)
     size = _topology_bytes(counts) + positions.nbytes
     layers = 0
     for attr in mesh.attributes:
@@ -209,7 +321,10 @@ def capture(mesh, previous=None, owner_index=None):
             attr.data.foreach_get(prop, values)
             if not np.isfinite(values).all():
                 raise ValueError("Non-finite mesh attribute")
-        result["a:" + attr.name] = [domain, kind, _pack(values)]
+        key = "a:" + attr.name
+        layer = previous.get(key)
+        prior = layer[2] if isinstance(layer, list) and len(layer) == 3 else None
+        result[key] = [domain, kind, _column(values, prior)]
     shapes.capture(mesh, result)
     return result
 
@@ -251,6 +366,19 @@ def _read_positions(mesh, counts, state, previous):
     return result
 
 
+def _decode_attribute(name, packed, dtype, count, nbytes):
+    values = np.frombuffer(_unpack(packed, nbytes), dtype)
+    if not np.isfinite(values).all():
+        raise ValueError("Non-finite mesh attribute")
+    if dtype == "?" and count and values.view("u1").max() > 1:
+        raise ValueError("Invalid boolean mesh attribute")
+    if name == "material_index" and count and (values.min() < 0 or values.max() > 32766):
+        raise ValueError("Invalid material index")
+    if name == ".sculpt_mask" and count and (values.min() < 0 or values.max() > 1):
+        raise ValueError("Invalid sculpt mask")
+    return values
+
+
 def _read_attributes(state, counts, previous):
     size = _topology_bytes(counts) + 12 * counts[0]
     attributes = {}
@@ -272,13 +400,7 @@ def _read_attributes(state, counts, previous):
             raise ValueError("Mesh attributes exceed transfer limits")
         values = None
         if previous is None or previous.get(key) != value:
-            values = np.frombuffer(_unpack(packed, nbytes), dtype)
-            if not np.isfinite(values).all():
-                raise ValueError("Non-finite mesh attribute")
-            if name == "material_index" and count and (values.min() < 0 or values.max() > 32766):
-                raise ValueError("Invalid material index")
-            if name == ".sculpt_mask" and count and (values.min() < 0 or values.max() > 1):
-                raise ValueError("Invalid sculpt mask")
+            values = _decode_attribute(name, packed, dtype, count, nbytes)
         attributes[name] = (domain, kind, prop, values)
     return attributes
 
@@ -316,7 +438,15 @@ def _prepare(mesh, state, previous, skin):
         raise ValueError("Missing mesh topology")
     counts = topology.get("counts")
     _topology_bytes(counts)
-    current = previous["topology"] if previous is not None else _topology(mesh)
+    if previous is not None:
+        # A stale caller must never suppress validation or replace intervening
+        # local edits. Compare the native columns before skipping any blocks.
+        if (not isinstance(previous, dict) or
+                previous != capture(mesh, previous, {mesh.session_uid: owners})):
+            raise ValueError("Stale mesh snapshot")
+        current = previous["topology"]
+    else:
+        current = _topology(mesh)
     rebuild = current != topology
     shape_plan = shapes.prepare(mesh, owners, state, previous, counts[0], rebuild)
     weights = indices = None
@@ -329,8 +459,6 @@ def _prepare(mesh, state, previous, skin):
                 raise ValueError("Weighted topology requires a single-user mesh")
             from . import rig
             weights = rig.validate_rebuild(owners[0], skin, counts, indices)
-    elif _counts(mesh) != counts:
-        raise ValueError("Stale mesh snapshot")
     positions = _read_positions(mesh, counts, state, previous)
     attributes = _read_attributes(state, counts, previous)
     remove = []
@@ -362,6 +490,9 @@ def apply(mesh, state, previous=None, skin=None):
     """Apply merged state. Optional previous must be a fresh capture of this mesh."""
     (owners, counts, rebuild, indices, positions, attributes,
      remove, shape_plan, weights) = _prepare(mesh, state, previous, skin)
+    # Avoid an otherwise redundant depsgraph and GPU invalidation.
+    if previous is not None and state == previous:
+        return
     # Backups only belong to a validated commit, never to preflight.
     shapes.preserve_removed(mesh, state, previous, rebuild)
     if rebuild:

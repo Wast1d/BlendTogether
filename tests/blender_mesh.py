@@ -65,7 +65,8 @@ def run():
         rejected(mesh.apply, target, state | bad)
         assert mesh.capture(target) == state
 
-    # Concurrent same-block edits, including a deliberate same-vertex collision.
+    # Different axes can merge even within one vertex. A tie only affects
+    # the axis both artists actually changed.
     source.vertices[0].co.x = 2.5
     source.vertices[3].co.z = 4
     local = mesh.capture(source)
@@ -73,7 +74,10 @@ def run():
     target.vertices[1].co.x = 8
     remote = mesh.capture(target)
     merged = mesh.merge_chunk(state["p:0"], local["p:0"], remote["p:0"])
-    assert mesh.merge_positions(state["p:0"], local["p:0"], remote["p:0"])[1]
+    assert not mesh.merge_positions(state["p:0"], local["p:0"], remote["p:0"])[1]
+    source.vertices[0].co.y = -4
+    second, conflict = mesh.merge_positions(state["p:0"], mesh.capture(source)["p:0"], remote["p:0"])
+    assert conflict and second == merged
     result = state | {"p:0": merged}
     bpy.ops.object.mode_set(mode="SCULPT")
     assert ob.mode == "SCULPT"
@@ -81,7 +85,7 @@ def run():
     mesh.apply(source, result, mesh.capture(source))
     assert mesh.capture(source) == result
     bpy.ops.object.mode_set(mode="OBJECT")
-    assert source.vertices[0].co == target.vertices[0].co
+    assert source.vertices[0].co.x == 2.5 and source.vertices[0].co.y == -7
     assert source.vertices[1].co.x == 8
     assert source.vertices[3].co.z == 4
 
