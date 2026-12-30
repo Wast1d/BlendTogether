@@ -88,6 +88,26 @@ class ReplicaTests(unittest.TestCase):
                                         changed, conflicts, None), changed)
             self.assertEqual(conflicts, {topic})
 
+    def test_new_grease_pencil_keyframe_append_race(self):
+        base = {"layout": ["Ink"]}
+        key = "f:0:1"
+        left = {**base, key: {"type": "KEYFRAME", "strokes": ["mine"]}}
+        right = {**base, key: {"type": "KEYFRAME", "strokes": ["theirs"]}}
+        conflicts = set()
+        result = sync.merge("pencil/Board", base, left, right, conflicts, None)
+        self.assertEqual(result[key]["strokes"], ["theirs", "mine"])
+        self.assertFalse(conflicts)
+        self.assertEqual(right[key]["strokes"], ["theirs"])
+
+    def test_grease_pencil_erase_cannot_resurrect_strokes(self):
+        base = {"layout": ["Ink"], "f:0:1": {"type": "KEYFRAME", "strokes": ["old"]}}
+        local = {**base, "f:0:1": {"type": "KEYFRAME", "strokes": ["old", "new"]}}
+        for remote in ({"layout": ["Ink"]}, {"layout": []},
+                       {**base, "f:0:1": {"type": "KEYFRAME", "strokes": []}}):
+            conflicts = set()
+            self.assertEqual(sync.merge("pencil/A", base, local, remote, conflicts, None), remote)
+            self.assertEqual(conflicts, {"pencil/A"})
+
     def test_gap(self):
         with self.assertRaises(ValueError):
             self.rep.receive(dict(type="patch", revision=10))

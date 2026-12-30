@@ -1,10 +1,10 @@
 # BlendTogether en français
 
-[Bilan des tests et mesures de fluidité de la version 0.3.0](verification-0.3.0-fr.md)
+[Tests de la version 0.4.0](verification-0.4.0-fr.md) · [Mesures de fluidité de la version 0.3.0](verification-0.3.0-fr.md)
 
-[ZIP à installer](https://github.com/Wast1d/BlendTogether/releases/download/v0.3.0/blend_together-0.3.0.zip) · [Tests de compatibilité](https://github.com/Wast1d/BlendTogether/actions/workflows/compatibility.yml) · [Code source](../README.md)
+[ZIP à installer](https://github.com/Wast1d/BlendTogether/releases/download/v0.4.0/blend_together-0.4.0.zip) · [Tests de compatibilité](https://github.com/Wast1d/BlendTogether/actions/workflows/compatibility.yml) · [Code source](../README.md)
 
-**Version 0.3.0 alpha.** Chaque participant et le relais doivent utiliser le protocole 2. Mettez tous les postes à jour. Travaillez sur des copies séparées et gardez une sauvegarde. À la connexion, les données du salon peuvent remplacer les objets, maillages et matériaux homonymes en mémoire.
+**Version 0.4.0 alpha.** Installez la version 0.4.0 sur chaque poste et mettez également le relais autonome à jour. Un ancien relais ignore les nouvelles coordonnées de caméra et de pointeur. Travaillez sur des copies séparées et gardez une sauvegarde. À la connexion, les données du salon peuvent remplacer les objets, maillages et matériaux homonymes en mémoire.
 
 ## Installer et se connecter
 
@@ -19,6 +19,25 @@
 **Relais autonome.** Si un relais est déjà en marche, tout le monde choisit **Coller l’invitation → Rejoindre le salon**. Le premier participant fournit la scène de départ. Attendez la révision 1 avant de transmettre les invitations. L’adresse locale peut différer de l’adresse publique. Avec l’hébergement intégré, le champ IP publique permet de changer l’adresse copiée dans l’invitation. Il ne configure pas la box.
 
 **Sécurité.** Le relais chiffre les connexions réseau avec TLS. Un certificat est créé à chaque démarrage. L’invitation contient son empreinte et une clé secrète qui autorise la modification de la scène. Partagez-la en privé. Seul l’hôte réseau a besoin d’OpenSSL ou de Git pour Windows. Les connexions sur le même PC en 127.0.0.1 peuvent rester en clair. Privilégiez un VPN privé et invitez uniquement des personnes de confiance.
+
+## Voir son partenaire
+
+Dans **N → Together**, les options **Partager ma vue** et **Partager mes curseurs** sont activées par défaut. Vous pouvez les désactiver avant la connexion ou en cours de session. Les boutons **Vues** et **Curseurs** permettent de masquer les repères reçus. Dans la vue 3D, conservez les superpositions de Blender activées.
+
+- **Caméra.** Un cadre coloré indique où votre partenaire regarde. Cliquez sur l’icône de caméra à côté de son pseudo pour reprendre son orientation, son centre de vue et sa distance une seule fois. Cette commande laisse la caméra de rendu en place. Le cadrage peut varier selon la focale et la taille de l’écran.
+- **Souris.** Le pointeur porte le pseudo de son propriétaire. Sa position suit la surface visée ou le plan de dessin Grease Pencil. Dans le vide, le calcul utilise la profondeur du centre de la vue. L’accrochage à un trait existant est approximatif. Dans les éditeurs d’images et de nœuds, ouvrez la même image ou le même graphe.
+- **Écriture.** Dans l’éditeur de texte, ouvrez un bloc de texte du même nom et de même contenu pour voir le point d’insertion, la ligne et la colonne. L’extension transmet les coordonnées et un identifiant de correspondance. Les frappes, les chemins de fichiers et le contenu de cet éditeur restent locaux. Pour un objet Texte 3D, le texte est partagé à la sortie du mode Édition. Blender n’expose pas son curseur d’insertion 3D.
+
+Ces repères sont temporaires. Ils disparaissent après déconnexion ou expiration et ne sont enregistrés ni dans le fichier ni dans le rendu.
+
+## Dessiner ensemble avec Grease Pencil
+
+1. Ajoutez un objet **Grease Pencil**. Choisissez un calque visible et déverrouillé, puis placez-vous tous les deux sur la même image de la chronologie.
+2. Passez en mode Dessin. Tracez un trait chacun, puis relâchez le stylet. Chaque trait terminé apparaît chez l’autre. Vous pouvez rester en mode Dessin pour recevoir les modifications.
+3. Effacez un trait ou changez la couleur du matériau. Les effacements, les calques et les images clés se transmettent dans les deux sens. La position de lecture de la chronologie reste locale.
+4. Si les deux personnes ajoutent des traits au même dessin sans toucher aux traits existants, les ajouts peuvent fusionner. Coordonnez les effacements, le changement d’ordre des calques et l’édition des mêmes traits. Sortez des modes Édition ou Sculpture pour recevoir les changements en attente.
+
+Les dessins acceptent jusqu’à 128 calques, 4 096 images clés, 500 000 points et 32 768 traits, dans la limite de taille du salon. Sur Blender 4.2, la limite est de 16 384 traits et 8 192 points par trait. Les annotations, les masques, les groupes de calques, le parentage, les poids, les attributs personnalisés, les courbes non polygonales et les dessins partagés entre plusieurs images restent exclus. Les fichiers de pinceaux et de textures propres aux matériaux Grease Pencil restent locaux.
 
 ## Un premier essai à deux
 

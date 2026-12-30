@@ -158,9 +158,10 @@ def test_pencil():
         bpy.ops.object.mode_set(mode="OBJECT")
 
 
-assert bpy.app.background and not bpy.data.filepath
-test_picking()
-test_overlay()
-test_caret_and_state()
-test_pencil()
-print("View frustum, surface picking, Grease Pencil planes and overlay geometry passed")
+if __name__ == "__main__":
+    assert bpy.app.background and not bpy.data.filepath
+    test_picking()
+    test_overlay()
+    test_caret_and_state()
+    test_pencil()
+    print("View frustum, surface picking, Grease Pencil planes and overlay geometry passed")

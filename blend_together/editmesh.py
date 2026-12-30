@@ -55,7 +55,9 @@ def capture(data, previous=None):
     if (not isinstance(data, bpy.types.Mesh) or not data.is_editmode
             or not data.is_editable or data.library or data.override_library or data.shape_keys):
         raise ValueError("Expected a local edit mesh without shape keys")
-    if any(w.modal_operators for w in bpy.context.window_manager.windows):
+    observer = {"BLEND_TOGETHER_OT_observe_pointer", "blend_together.observe_pointer"}
+    if any(op.bl_idname not in observer for w in bpy.context.window_manager.windows
+           for op in w.modal_operators):
         raise ValueError("Waiting for the active operator to finish")
     bm = bmesh.from_edit_mesh(data)
     _check(data, bm)

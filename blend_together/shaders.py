@@ -42,6 +42,14 @@ _MATERIAL = """
     volume_intersection_method max_vertex_displacement pass_index
 """.split()
 
+# Grease Pencil material settings are separate from the shader graph.
+_INK = """
+    color fill_color mix_color mix_factor mix_stroke_factor texture_angle
+    texture_scale texture_offset pixel_size hide ghost texture_clamp flip
+    use_overlap_strokes use_stroke_holdout use_fill_holdout show_stroke show_fill
+    alignment_mode alignment_rotation mode stroke_style fill_style gradient_type
+""".split()
+
 # Attribute names come exclusively from this list, never the network.
 _PROPS = """
     label location width hide mute use_custom_color color show_options show_preview
@@ -167,6 +175,11 @@ def capture(material):
     """Capture material settings and its active graph."""
     use_nodes = bpy.app.version >= (5, 0, 0) or material.use_nodes
     state = {"use_nodes": use_nodes}
+    ink = material.grease_pencil
+    if ink:
+        for key in _INK:
+            if hasattr(ink, key):
+                state["ink:" + key] = _value(getattr(ink, key))
     for attr in _MATERIAL:
         if hasattr(material, attr):
             state[attr] = _value(getattr(material, attr))
@@ -331,6 +344,14 @@ def apply(material, state):
     """Apply a complete merged material state, keeping local selection."""
     if not material.is_editable:
         return
+    if "ink:color" in state:
+        if not material.grease_pencil:
+            if material.users:
+                raise ValueError("Grease Pencil material name already in use")
+            bpy.data.materials.create_gpencil_data(material)
+        for key in _INK:
+            if "ink:" + key in state and hasattr(material.grease_pencil, key):
+                _set(material.grease_pencil, key, state["ink:" + key])
     if bpy.app.version < (5, 0, 0) and "use_nodes" in state:
         _set(material, "use_nodes", state["use_nodes"])
     for attr in _MATERIAL:

@@ -11,7 +11,7 @@ from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup, WindowManager
 
-from . import sculpt, textures
+from . import presence, sculpt, textures
 from .session import Session, address
 
 active = None
@@ -51,11 +51,15 @@ def mark_changes(scene, depsgraph):
         block = change.id.original
         if isinstance(block, bpy.types.Mesh):
             adapter.dirty.add(block.name)
+        elif block.bl_rna.identifier in {"GreasePencil", "GreasePencilv3"}:
+            adapter.refresh.add("pencil/" + block.name)
         elif isinstance(block, bpy.types.Lattice):
             adapter.moved.add("lattice/" + block.name)
         elif isinstance(block, bpy.types.Object):
             if block.type == "MESH" and change.is_updated_geometry:
                 adapter.dirty.add(block.data.name)
+            elif block.type in {"GPENCIL", "GREASEPENCIL"} and change.is_updated_geometry:
+                adapter.refresh.add("pencil/" + block.data.name)
             elif block.type == "LATTICE" and change.is_updated_geometry:
                 adapter.moved.add("lattice/" + block.data.name)
             adapter.mark_object(block, transform=change.is_updated_transform or block.type == "LATTICE")
@@ -70,7 +74,10 @@ def tick():
     if not active:
         return None
     try:
-        active.interval = bpy.context.window_manager.blend_together.interval
+        settings = bpy.context.window_manager.blend_together
+        active.interval = settings.interval
+        if active.tracker:
+            active.tracker.update(settings)
         active.tick()
         if time.monotonic() >= redraw_at:
             redraw()
@@ -92,6 +99,10 @@ class BT_Settings(PropertyGroup):
     fingerprint: StringProperty(name="TLS fingerprint", maxlen=64, options={"SKIP_SAVE"})
     public_ip: StringProperty(name="Public IPv4", maxlen=15, options={"SKIP_SAVE"})
     share_textures: BoolProperty(name="Share textures", default=True, options={"SKIP_SAVE"})
+    share_view: BoolProperty(name="Share my view", default=True, options={"SKIP_SAVE"})
+    share_pointer: BoolProperty(name="Share pointer and text cursor", default=True, options={"SKIP_SAVE"})
+    show_views: BoolProperty(name="Show views", default=True, options={"SKIP_SAVE"})
+    show_pointers: BoolProperty(name="Show pointers", default=True, options={"SKIP_SAVE"})
     interval: FloatProperty(name="Update interval", subtype="TIME", default=0.04,
                             min=0.02, max=3, precision=2, options={"SKIP_SAVE"})
 
@@ -112,6 +123,9 @@ class BT_OT_connect(Operator):
         box.label(text=tr("Keep the invitation secret. Only invite trusted artists.",
                           "Invitation secrète, réservée aux personnes de confiance."))
         cfg = context.window_manager.blend_together
+        if cfg.share_view or cfg.share_pointer:
+            box.label(text=tr("Your enabled view and pointer are shared.",
+                              "Vue et pointeur partagés selon vos réglages."), icon="HIDE_OFF")
         if cfg.share_textures:
             box.label(text=tr("Referenced shader images will be shared.",
                               "Les images des shaders seront partagées."))
@@ -135,6 +149,8 @@ class BT_OT_connect(Operator):
                 address(cfg.public_ip, "host")
             active = Session(cfg.ip, cfg.port, cfg.nickname, token, self.host, cfg.interval,
                              cfg.share_textures, cfg.fingerprint)
+            active.tracker = presence.Tracker(active)
+            active.tracker.start()
             if not bpy.app.timers.is_registered(tick):
                 bpy.app.timers.register(tick, first_interval=0.02)
         except Exception as exc:
@@ -223,6 +239,11 @@ def note(layout, message, icon="INFO"):
         layout.label(text=line, icon=icon if not i else "BLANK1")
 
 
+def share_options(layout, cfg):
+    layout.prop(cfg, "share_view", text=tr("Share my view", "Partager ma vue"))
+    layout.prop(cfg, "share_pointer", text=tr("Share pointer & caret", "Partager mes curseurs"))
+
+
 class BT_Panel:
     bl_label = "BlendTogether"
     bl_region_type = "UI"
@@ -243,6 +264,7 @@ class BT_Panel:
             col.prop(cfg, "port")
             col.prop(cfg, "interval", text=tr("Interval (s)", "Intervalle (s)"))
             layout.prop(cfg, "share_textures", text=tr("Share textures", "Partager les textures"))
+            share_options(layout, cfg)
             if cfg.ip.startswith("127."):
                 note(layout, tr("Local only. For a team, enter your VPN IPv4 before hosting.",
                                 "Local uniquement. Pour un groupe, indiquez votre IPv4 VPN avant d’héberger."))
@@ -272,6 +294,10 @@ class BT_Panel:
             box.prop(cfg, "interval", text=tr("Interval (s)", "Intervalle (s)"))
             if active.fingerprint:
                 box.label(text=tr("Encrypted · TLS", "Chiffré · TLS"), icon="LOCKED")
+            share_options(box, cfg)
+            row = box.row(align=True)
+            row.prop(cfg, "show_views", text=tr("Views", "Vues"), toggle=True, icon="CAMERA_DATA")
+            row.prop(cfg, "show_pointers", text=tr("Pointers", "Curseurs"), toggle=True, icon="CURSOR")
             obj = context.active_object
             if obj and obj.type == "MESH" and obj.use_dynamic_topology_sculpting:
                 box.operator("blend_together.publish_sculpt",
@@ -286,7 +312,15 @@ class BT_Panel:
                     people.label(text=name + tr("  (you)", "  (vous)"), icon="USER")
                 else:
                     obj, mode = active.presence.get(uid, ("", ""))
-                    people.label(text=f"{name}   {obj}   {mode.title()}", icon="USER")
+                    row = people.row(align=True)
+                    row.label(text=f"{name}   {obj}   {mode.title()}", icon="USER")
+                    visual = active.visuals.get(uid, {})
+                    if context.area.type == "VIEW_3D" and "rotation" in visual:
+                        row.operator("blend_together.match_view", text="", icon="VIEW_CAMERA").peer = uid
+                    if cfg.show_pointers and "caret" in visual:
+                        line, column = visual["caret"]
+                        people.label(text=tr("Line", "Ligne") + f" {line + 1}  ·  " +
+                                     tr("Column", "Colonne") + f" {column + 1}", icon="TEXT")
             if active.deferred and active.was_dragging:
                 note(layout.box(), tr("Incoming edits will apply after the transform.",
                                       "Les modifications arriveront à la fin du geste."))
@@ -317,7 +351,8 @@ class BT_PT_nodes(BT_Panel, Panel):
 
 
 CLASSES = (BT_Settings, BT_OT_connect, BT_OT_leave, BT_OT_copy, BT_OT_paste,
-           BT_OT_publish_sculpt, BT_PT_view, BT_PT_nodes)
+           BT_OT_publish_sculpt, presence.BT_OT_observe_pointer, presence.BT_OT_match_view,
+           BT_PT_view, BT_PT_nodes)
 
 
 def register():

@@ -96,6 +96,38 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await b.expect("peers"))["peers"], {guest["client"]: "Alex"})
         self.assertEqual(self.room.revision, 0)
 
+    async def test_visual_presence_is_ephemeral(self):
+        a, host = await self.join()
+        visual = dict(eye=[0, 0, 5], corners=[[x, y, 4] for x in (-1, 1) for y in (-1, 1)],
+                      rotation=[1, 0, 0, 0], focus=[0, 0, 0], distance=5, ortho=False,
+                      point=[0, 0, 1], hit=True)
+        a.send(type="presence", object="Ink", mode="PAINT_GREASE_PENCIL", visual=visual)
+        b, guest = await self.join(name="Alex")
+        self.assertEqual(guest["state"], {})
+        await a.expect("peers")
+        msg = await b.expect("presence")
+        self.assertEqual(msg["client"], host["client"])
+        self.assertEqual(msg["visual"], visual)
+        a.send(type="presence", object="", mode="OBJECT", visual={})
+        self.assertEqual((await b.expect("presence"))["visual"], {})
+        self.assertEqual(self.room.revision, 0)
+        self.assertEqual(self.room.state, {})
+
+    def test_presence_field_limits(self):
+        for invalid in (
+            {"point": [0, 0, float("nan")], "hit": True},
+            {"point": [0, 0, 1], "hit": 1},
+            {"point": [0, 0, 1], "hit": True, "extra": "never forward"},
+            {"eye": [0, 0, 0], "corners": [[1, 1, 1]] * 5},
+            {"editor": "TEXT_EDITOR", "target": "a" * 32, "caret": [-1, 1]},
+            {"editor": "TEXT_EDITOR", "target": "a" * 32, "caret": [0, 0], "text": "private"},
+            {"editor": "IMAGE_EDITOR", "target": "file.png", "xy": [0, 0]},
+            {"editor": "NODE_EDITOR", "target": "b" * 32, "xy": [0, 1e15]},
+            {"focus": [1, 0, 1]}, [], 1, None,
+        ):
+            with self.assertRaises(relay.ProtocolError):
+                relay.check_visual(invalid)
+
     async def test_race_rebase_and_late_join(self):
         a, left = await self.join()
         b, right = await self.join()

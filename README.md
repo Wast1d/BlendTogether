@@ -4,11 +4,11 @@
 
 Sculpt one side of a model while another artist works on its surface, lights or camera. BlendTogether is a self-hosted Blender extension. It runs a small room server from Blender, shows who is working on which object and exchanges edits over a private network. The extension requires no account or external Python packages.
 
-**0.3.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.3 uses protocol 2. Install the same extension version on all clients to share the new data types.
+**0.4.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.4 uses protocol 2. Update every client **and the standalone relay** to 0.4.0. An older relay cannot forward the new view and pointer fields.
 
 ## First session
 
-1. Download **blend_together-0.3.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.3.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
+1. Download **blend_together-0.4.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.4.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
 2. Enable **Allow Online Access** under **Preferences → System**. Use the same Blender major and minor version on every machine, for example 5.3.x. Open separate copies of the same .blend with matching assets and names. Start in Object Mode.
 3. In the 3D Viewport or Shader Editor, press **N → Together**. Set a display name. The host enters their own private VPN IPv4 or trusted LAN IPv4, selects **Host a room** and then **Copy invitation**. For two instances on one computer, leave 127.0.0.1. If prompted by your firewall, allow only the intended private network.
 4. Send the invitation privately. Guests choose **Paste invitation → Join room**. Joining can replace matching objects, geometry and materials. Local-only objects are left alone. Check the people list and any skipped items.
@@ -18,6 +18,21 @@ Sculpt one side of a model while another artist works on its surface, lights or 
 **Network rooms require TLS.** The host needs OpenSSL on PATH or Git for Windows. Guests use Blender's Python. Share each new invitation privately, including its secret and pinned certificate fingerprint. For a server behind a router, the optional invite IP changes only the address copied to the clipboard. The add-on does not configure routers. A private VPN is recommended. Localhost rooms can run without TLS. See [security and recovery](SECURITY.md).
 
 For a standalone server **all** artists choose Join room. The first client publishes the initial scene. Later clients receive the room state. The room owner provides an invitation containing the address each artist can reach.
+
+## See where other artists are working
+
+In **N → Together**, **Share my view** and **Share pointer & caret** control what you send. Both are enabled by default and can be changed before connecting or during a session. **Views** and **Pointers** control what you see. Keep Blender's viewport overlays enabled.
+
+- A colored camera outline shows the other artist's working view. Click the camera button next to their name in a 3D View to match the orientation, focus and distance once. This leaves the scene camera alone. Different lenses and viewport sizes can change the framing.
+- A labeled pointer marks a 3D surface or drawing plane. In empty space it uses the view pivot depth. Snapping to another Grease Pencil stroke is approximate. Pointers also appear on matching images and node trees.
+- The Text Editor shows the insertion point and the pointer on a matching text block. Use the same contents for accurate positioning. Only the matching identifier and coordinates travel. Text Editor contents, file paths and keystrokes are excluded from presence messages. A 3D Text object's actual geometry and text still sync when leaving Edit Mode.
+- These markers are temporary. They do not appear in renders or saved projects. They clear on disconnect and expire if the peer goes silent.
+
+## Draw together
+
+Add a **Grease Pencil** object and enter Draw Mode. Use a visible, unlocked layer and matching timeline frames. Strokes and erasures are sent after the gesture ends. Both artists can stay in Draw Mode. New strokes appended concurrently to an unchanged drawing can merge. Coordinate erasing, editing existing strokes, reordering layers and changing materials. Exit Edit or Sculpt Mode on the drawing to receive waiting changes.
+
+The drawing adapter supports up to 128 layers, 4,096 frames and 500,000 points within the room size limit. Blender 4.2 supports up to 16,384 strokes with 8,192 points each. Newer releases support 32,768 strokes in total. The sidebar reports unsupported drawings. Keep backups before joining.
 
 ## Motion and modeling
 
@@ -33,6 +48,7 @@ The default sampling interval is **0.04 s**. Change **Interval (s)** in the Toge
 | --- | --- | --- |
 | Scene | Transforms, object parenting, collection membership, renames, addition and removal of meshes, cameras, lights, empties, lattices, curves, text and armatures | Collection hierarchy, bone parenting, library overrides, object constraints, simulation and render settings |
 | Mesh | Base geometry, connectivity, face material indices, UV coordinates, seams, color layers, sharp edges and creases | Shape key geometry, custom normals and in-progress Edit Mode operations |
+| Grease Pencil | Polygonal strokes, erasing, layers, keyframes, thickness, opacity, vertex colors, stroke and fill styles, material slots | Annotations, curves, masks, layer groups, parenting, weights, custom attributes, shared drawings and brush or material texture files |
 | Lattices | Cage resolution, live control points, interpolation, outside mode, weights and mesh modifier targets | Shape keys, weighted multi-user cages and cages above 32,000 points |
 | Curves and text | Classic Bézier, poly and NURBS splines, handles, bevel, taper, formatted text and material slots after Edit Mode | Hair curves, surfaces, custom bevel profiles, multiple text boxes, shape keys and font file transfer |
 | Sculpt | Fixed-topology positions, masks, face sets, Dyntopo checkpoints and Multires displacements | Active Dyntopo BMesh, custom brushes, stroke history and external Multires storage |
@@ -42,7 +58,7 @@ The default sampling interval is **0.04 s**. Change **Interval (s)** in the Toge
 | Animation | Active Action F-curves, including keyframes, interpolation and handles on supported object, bone, shape key, camera, light and shader properties | Drivers, NLA strips, modified or sampled curves, shared slots and playback synchronization |
 | Modifiers | Selected properties in [30 mesh modifier families](blend_together/modifiers.py), including Lattice, Curve, Boolean, Shrinkwrap, Simple Deform and fixed-count Array. Local-only entries can coexist with shared modifiers | Bound caches, custom falloffs and profiles, arbitrary fields, excessive subdivision or repetition |
 | Geometry Nodes | Numeric, vector, color, rotation and boolean inputs on matching existing modifiers and groups | Graph transfer, attributes, bakes, files and creation of new groups |
-| Team | Display name, active object, mode and connection status | Chat, viewports, selection, matching undo histories and persistent accounts |
+| Team | Display name, active object, mode, working view, pointer, Text Editor insertion position and connection status | Chat, Text Editor contents, 3D font insertion position, selection, matching undo histories and persistent accounts |
 
 ## Working with detailed assets
 

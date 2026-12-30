@@ -11,6 +11,13 @@ from mathutils import Matrix
 from . import animation, curves, editmesh, lattice, mesh, rig, sculpt, shaders, textures
 from .modifiers import apply_modifiers, capture_modifiers
 
+if bpy.app.version < (4, 3, 0):
+    from . import pencil_legacy as pencil
+    PENCIL = "GPENCIL"
+else:
+    from . import pencil
+    PENCIL = "GREASEPENCIL"
+
 OBJECT = ("rotation_mode", "location", "rotation_euler", "rotation_quaternion",
           "rotation_axis_angle", "scale", "color", "hide_render", "display_type",
           "show_in_front", "empty_display_type", "empty_display_size")
@@ -21,7 +28,15 @@ CAMERA = ("type", "lens", "sensor_fit", "sensor_width", "sensor_height", "shift_
 DOF = ("use_dof", "focus_distance", "aperture_fstop", "aperture_blades", "aperture_ratio")
 TRANSFORM = OBJECT[:6]
 DATA = {"MESH": "meshes", "LIGHT": "lights", "CAMERA": "cameras", "ARMATURE": "armatures",
-        "LATTICE": "lattices", "CURVE": "curves", "FONT": "curves"}
+        "LATTICE": "lattices", "CURVE": "curves", "FONT": "curves", PENCIL: None}
+
+
+def pencil_busy(name):
+    # A paint session can stay open. Active strokes are protected separately
+    # by Session.modal_state. Never replace points owned by Edit or Sculpt.
+    return any(o.type == PENCIL and o.data.name == name and
+               o.mode not in {"OBJECT", "PAINT_GPENCIL", "PAINT_GREASE_PENCIL"}
+               for o in bpy.data.objects)
 
 
 def plain(v):
@@ -315,7 +330,7 @@ class Scene:
             if obj.type not in DATA or obj.type == "ARMATURE" or not local(obj.data):
                 continue
             data = obj.data
-            topic = obj.type.lower() + "/" + data.name
+            topic = ("pencil" if obj.type == PENCIL else obj.type.lower()) + "/" + data.name
             if topic in result:
                 continue
             if obj.type == "LIGHT":
@@ -325,6 +340,23 @@ class Scene:
                     shader_groups(data.node_tree, groups)
             elif obj.type == "CAMERA":
                 result[topic] = dict(read(data, CAMERA), dof=read(data.dof, DOF))
+            elif obj.type == PENCIL:
+                slots = "ink_slots/" + data.name
+                if pencil_busy(data.name):
+                    for part in (slots, topic):
+                        if part in previous:
+                            result[part] = previous[part]
+                    continue
+                result[slots] = {"names": [m.name if m else "" for m in data.materials]}
+                try:
+                    if full or force or topic in self.refresh or topic not in previous:
+                        result[topic] = pencil.capture(data, previous.get(topic))
+                    else:
+                        result[topic] = previous[topic]
+                except (ValueError, RuntimeError, TypeError, KeyError) as exc:
+                    self.warnings[topic] = str(exc)
+                    if topic in previous:
+                        result[topic] = previous[topic]
             elif obj.type in {"CURVE", "FONT", "LATTICE"}:
                 if obj.type != "LATTICE":
                     slots = "curve_slots/" + data.name
@@ -414,7 +446,7 @@ class Scene:
                 raise ValueError("Object exists outside this scene")
         data = None
         if kind in DATA:
-            blocks = getattr(bpy.data, DATA[kind])
+            blocks = pencil.blocks() if kind == PENCIL else getattr(bpy.data, DATA[kind])
             data_name = block_name(values["data"])
             data = blocks.get(data_name)
             if not data:
@@ -478,7 +510,8 @@ class Scene:
         objects = {self.identify(o): o for o in scene.objects if local(o)}
         # Create data-blocks first, then resolve references and copy their contents.
         phases = ("object", "parent", "texture", "group", "material", "slots", "mesh",
-                  "lattice", "curve_slots", "curve", "font", "light", "emitter", "camera", "world", "rig", "skin", "multires", "anim")
+                  "lattice", "curve_slots", "curve", "font", "ink_slots", "pencil",
+                  "light", "emitter", "camera", "world", "rig", "skin", "multires", "anim")
         by_type = {phase: [] for phase in phases}
         for topic in sorted(touched):
             kind, _, key = topic.partition("/")
@@ -567,9 +600,19 @@ class Scene:
                 lattice.apply(data, values, previous)
             else:
                 curves.apply(data, values, previous)
-        elif kind in ("mesh", "slots", "curve_slots"):
-            data = (bpy.data.curves if kind == "curve_slots" else bpy.data.meshes).get(name)
-            if not local(data) or data.is_editmode:
+        elif kind == "pencil":
+            data = pencil.blocks().get(name)
+            if not local(data) or pencil_busy(name):
+                raise ValueError("Missing or busy Grease Pencil")
+            pencil.apply(data, values, previous)
+        elif kind in ("mesh", "slots", "curve_slots", "ink_slots"):
+            if kind == "ink_slots":
+                data = pencil.blocks().get(name)
+                if pencil_busy(name) or getattr(data, "is_annotation", False):
+                    raise ValueError("Unavailable Grease Pencil slots")
+            else:
+                data = (bpy.data.curves if kind == "curve_slots" else bpy.data.meshes).get(name)
+            if not local(data) or getattr(data, "is_editmode", False):
                 raise ValueError("Missing or busy geometry")
             if kind != "mesh":
                 names = values["names"]

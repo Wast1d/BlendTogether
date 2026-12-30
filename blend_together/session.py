@@ -12,6 +12,7 @@ import time
 import bpy
 
 from . import mesh, scene, sync, wire
+from .relay import check_visual, ProtocolError
 
 
 def address(value, fingerprint=""):
@@ -91,6 +92,13 @@ class Session:
         self.last_mode = bpy.context.mode
         self.last_presence = None
         self.presence = {}
+        self.tracker = None
+        self.visual = {}
+        self.last_visual = {}
+        self.visuals = {}
+        self.visual_at = {}
+        self.visual_revision = 0
+        self.next_visual = self.heartbeat = 0
         self.peers = {}
         self.replica = None
         self.observed = {}
@@ -101,6 +109,9 @@ class Session:
         self.host = Host(self.ip, port, token, tls) if host else None
 
     def close(self):
+        if self.tracker:
+            self.tracker.close()
+            self.tracker = None
         if self.link:
             self.link.close()
         if self.host:
@@ -221,6 +232,8 @@ class Session:
 
     def busy(self, key):
         kind, _, name = key.partition("/")
+        if kind in {"pencil", "ink_slots"}:
+            return scene.pencil_busy(name)
         if kind in {"lattice", "curve", "font", "curve_slots"}:
             data = (bpy.data.lattices if kind == "lattice" else bpy.data.curves).get(name)
             return bool(data and data.is_editmode)
@@ -254,6 +267,38 @@ class Session:
                     return True
         return False
 
+    def receive_visual(self, uid, visual, now):
+        try:
+            visual = check_visual(visual)
+        except ProtocolError:
+            visual = {}
+        if visual:
+            self.visual_at[uid] = now
+            if self.visuals.get(uid) != visual:
+                self.visuals[uid] = visual
+                self.visual_revision += 1
+        else:
+            self.visual_at.pop(uid, None)
+            if self.visuals.pop(uid, None) is not None:
+                self.visual_revision += 1
+
+    def send_presence(self, now):
+        obj = bpy.context.view_layer.objects.active
+        current = (obj.name if obj else "", obj.mode if obj else "OBJECT")
+        # A single replaceable sample, independent of edits and acknowledgements.
+        if current == self.last_presence and (now < self.next_visual or
+                (self.visual == self.last_visual and (not self.visual or now < self.heartbeat))):
+            return
+        try:
+            sample = check_visual(self.visual)
+        except ProtocolError:
+            sample = {}
+        self.link.send(dict(type="presence", object=current[0], mode=current[1], visual=sample))
+        self.link.flush()
+        self.last_presence = current
+        self.last_visual = sample.copy()
+        self.next_visual, self.heartbeat = now + 0.04, now + 2.5
+
     def tick(self):
         now = time.monotonic()
         if not bpy.app.online_access:
@@ -284,17 +329,16 @@ class Session:
                 self.presence = {k: v for k, v in self.presence.items() if k in self.peers}
             elif kind == "presence":
                 self.presence[msg["client"]] = (msg["object"], msg["mode"])
+                self.receive_visual(msg["client"], msg.get("visual", {}), now)
             elif kind in ("welcome", "retry", "patch"):
                 self.inbox.append(msg)
             else:
                 raise ValueError("Unknown relay message")
+        for uid, seen in list(self.visual_at.items()):
+            if (self.replica and uid not in self.peers) or now - seen > 8:
+                self.receive_visual(uid, {}, now)
         if self.replica and not self.link.pending:
-            obj = bpy.context.view_layer.objects.active
-            current = (obj.name if obj else "", obj.mode if obj else "OBJECT")
-            if current != self.last_presence:
-                self.link.send(dict(type="presence", object=current[0], mode=current[1]))
-                self.link.flush()
-                self.last_presence = current
+            self.send_presence(now)
         wm = bpy.context.window_manager
         if wm.is_interface_locked or bpy.app.is_job_running("RENDER"):
             return
@@ -315,7 +359,8 @@ class Session:
         # Do not write to Blender while a modal tool owns the data. Object
         # transforms and edit cages can be read safely without committing them.
         editing = ("SCULPT_OT_", "MESH_OT_", "OBJECT_OT_", "PAINT_OT_",
-                   "NODE_OT_", "CURVE_OT_", "UV_OT_", "VIEW3D_OT_edit_mesh")
+                   "NODE_OT_", "CURVE_OT_", "UV_OT_", "VIEW3D_OT_edit_mesh",
+                   "GREASE_PENCIL_OT_", "GPENCIL_OT_")
         dragging = False
         for window in wm.windows:
             for op in window.modal_operators:

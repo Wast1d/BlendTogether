@@ -41,6 +41,28 @@ def updated(state, patch):
     return result
 
 
+def merge_drawing(base, local, remote):
+    # Existing strokes keep their positions in the list. Only treat a new
+    # tail as an append if both peers retained the complete original prefix.
+    if not all(isinstance(d, dict) and isinstance(d.get("strokes"), list)
+               for d in (local, remote)):
+        return None
+    if local.get("type") != remote.get("type"):
+        return None
+    if base is MISSING:
+        original = []
+    elif (isinstance(base, dict) and isinstance(base.get("strokes"), list)
+          and base.get("type") == local.get("type")):
+        original = base["strokes"]
+    else:
+        return None
+    left, right = local["strokes"], remote["strokes"]
+    n = len(original)
+    if left[:n] != original or right[:n] != original:
+        return None
+    return {**remote, "strokes": right + left[n:]}
+
+
 def merge(topic, base, local, remote, conflicts, geometry):
     if local == base or local == remote:
         return remote
@@ -51,7 +73,7 @@ def merge(topic, base, local, remote, conflicts, geometry):
     is_mesh = topic.startswith(("mesh/", "multires/"))
     structural = ("topology",) if is_mesh else {
         "texture": ("layout",), "skin": ("layout", "groups"), "rig": ("rest",),
-        "lattice": ("layout",), "curve": ("layout",), "font": ("layout",),
+        "lattice": ("layout",), "curve": ("layout",), "font": ("layout",), "pencil": ("layout",),
     }.get(topic.partition("/")[0], ())
     if (base is None or local is None or remote is None or
             any(base.get(k) != local.get(k) or base.get(k) != remote.get(k)
@@ -66,6 +88,11 @@ def merge(topic, base, local, remote, conflicts, geometry):
         if ours == original or ours == theirs:
             continue
         if original != theirs:
+            if topic.startswith("pencil/") and key.startswith("f:"):
+                drawing = merge_drawing(original, ours, theirs)
+                if drawing is not None:
+                    merged[key] = drawing
+                    continue
             if (is_mesh and geometry.is_position(key) and
                     all(isinstance(v, str) for v in (original, ours, theirs))):
                 merged[key], collision = geometry.merge_positions(original, ours, theirs)

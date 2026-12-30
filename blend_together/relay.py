@@ -87,6 +87,60 @@ def counter(value):
     return value
 
 
+def check_visual(data):
+    """Bounded, ephemeral coordinates only. Nothing here enters the scene log."""
+    def vector(v, size, limit=1e12):
+        return (isinstance(v, list) and len(v) == size and
+                all(type(x) in (float, int) and -limit <= x <= limit for x in v))
+
+    if not isinstance(data, dict):
+        raise ProtocolError("Invalid presence")
+    if not data:
+        return data
+    keys = set(data)
+    valid = set()
+    if "eye" in keys:
+        corners = data.get("corners")
+        if not (vector(data["eye"], 3) and isinstance(corners, list) and len(corners) == 4 and
+                all(vector(v, 3) for v in corners)):
+            raise ProtocolError("Invalid view")
+        valid.update(("eye", "corners"))
+        if "rotation" in keys:
+            q = data["rotation"]
+            distance = data.get("distance")
+            if not (vector(q, 4, 1.01) and 0.98 < sum(n*n for n in q) < 1.02 and
+                    vector(data.get("focus"), 3) and type(distance) in (float, int)
+                    and 0.000001 <= distance <= 1e10 and type(data.get("ortho")) is bool):
+                raise ProtocolError("Invalid view pose")
+            valid.update(("rotation", "focus", "distance", "ortho"))
+    if "point" in keys:
+        if not vector(data["point"], 3) or type(data.get("hit")) is not bool:
+            raise ProtocolError("Invalid world pointer")
+        valid.update(("point", "hit"))
+    if "editor" in keys:
+        target = data.get("target")
+        if (data["editor"] not in ("TEXT_EDITOR", "IMAGE_EDITOR", "NODE_EDITOR")
+                or not isinstance(target, str) or not re.fullmatch("[a-f0-9]{32}", target)):
+            raise ProtocolError("Invalid editor")
+        valid.update(("target", "editor"))
+        if data["editor"] == "TEXT_EDITOR":
+            caret = data.get("caret")
+            if not (vector(caret, 2, 10000000) and all(type(n) is int and n >= 0 for n in caret)):
+                raise ProtocolError("Invalid text cursor")
+            valid.add("caret")
+            if "offset" in keys:
+                if not vector(data["offset"], 2, 1e5):
+                    raise ProtocolError("Invalid text mouse offset")
+                valid.add("offset")
+        else:
+            if not vector(data.get("xy"), 2, 1e9):
+                raise ProtocolError("Invalid editor coordinates")
+            valid.add("xy")
+    if valid != keys or ("point" in keys and "editor" in keys):
+        raise ProtocolError("Unexpected presence fields")
+    return data
+
+
 class Peer:
     """FIFO writes without making the whole room wait for a slow client."""
 
@@ -233,6 +287,7 @@ class Room:
                 "client": peer.id,
                 "object": string(message.get("object"), 255, empty=True),
                 "mode": string(message.get("mode"), 32, empty=True),
+                "visual": check_visual(message.get("visual", {})),
             })
             self.broadcast(peer.presence, exclude=peer)
             return
