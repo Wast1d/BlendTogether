@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Modern Grease Pencil probes on native Blender data, including erasure."""
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+import bpy
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from blend_together import pencil, sync
+
+
+def reject(fn, *args):
+    try:
+        fn(*args)
+    except ValueError:
+        return
+    raise AssertionError("Invalid Grease Pencil input accepted")
+
+
+def state(data):
+    return json.loads(json.dumps(pencil.capture(data), allow_nan=False))
+
+
+def copy(source, target, previous=None):
+    value = state(source)
+    pencil.apply(target, value, previous)
+    actual = state(target)
+    assert value == actual, [k for k in value if actual.get(k) != value[k]]
+    assert pencil.capture(target, actual) is actual
+    return value
+
+
+def line(drawing, length, offset):
+    drawing.add_strokes([length])
+    stroke = drawing.strokes[-1]
+    stroke.material_index = 1
+    stroke.cyclic = True
+    stroke.start_cap = 1
+    stroke.end_cap = 0
+    stroke.fill_opacity = 0.5
+    stroke.fill_color = (1, 0.25, 0.75, 1)
+    stroke.softness = 0.25
+    stroke.aspect_ratio = 1.25
+    stroke.time_start = 2.5
+    for i, point in enumerate(stroke.points):
+        point.position = (offset + i, 0.25 * i, i ** 2)
+        point.radius = 0.0625 * (i + 1)
+        point.opacity = 0.75
+        point.vertex_color = (1, 0.5, 0.25, 1)
+        point.rotation = 0.5
+        point.delta_time = 0.5 * i
+    drawing.tag_positions_changed()
+
+
+def run():
+    assert bpy.app.background
+    blocks = pencil.blocks()
+    bpy.ops.object.grease_pencil_add(type="MONKEY")
+    monkey = bpy.context.object.data
+    target = blocks.new("Receiver")
+    obj = bpy.data.objects.new("Receiver", target)
+    bpy.context.scene.collection.objects.link(obj)
+    for mat in monkey.materials:
+        target.materials.append(mat)
+    previous = copy(monkey, target)
+    assert len(target.layers) == 2
+
+    data = blocks.new("Ink")
+    for mat in monkey.materials:
+        data.materials.append(mat)
+    data.stroke_depth_order = "3D"
+    layer = data.layers.new("Encre : é")
+    layer.opacity = 0.75
+    layer.blend_mode = "MULTIPLY"
+    layer.tint_color = (0.25, 0.5, 0.75)
+    layer.tint_factor = 0.5
+    layer.translation = (1, 0, 3)
+    layer.scale = (1.5, 1, 2)
+    layer.radius_offset = 0.0125
+    layer.pass_index = 2
+    layer.frames.new(-7)
+    frame = layer.frames.new(9)
+    frame.keyframe_type = "BREAKDOWN"
+    line(frame.drawing, 4, 2)
+    line(frame.drawing, 3, 5)
+    layer = data.layers.new("Overlay")
+    line(layer.frames.new(1).drawing, 1, 2)
+    previous = copy(data, target, previous)
+    dst = target.layers[0].frames[1].drawing
+    stroke = dst.strokes[0]
+    assert stroke.cyclic and stroke.material_index == 1
+    assert tuple(stroke.fill_color) == (1, 0.25, 0.75, 1)
+    point = stroke.points[2]
+    assert tuple(point.position) == (4, 0.5, 4)
+    assert tuple(point.vertex_color) == (1, 0.5, 0.25, 1)
+    assert point.radius == 0.1875 and point.opacity == 0.75
+
+    # Active layer, keyframe selection and local point selection must survive.
+    target.layers.active = target.layers[1]
+    target.layers[0].frames[1].select = True
+    point.select = False
+    assert state(target) == previous
+    src = data.layers[0].frames[1].drawing
+    src.strokes[0].points[0].position.x = 14
+    src.strokes[0].points[1].radius = 0.5
+    line(src, 2, 8)
+    changed = copy(data, target, previous)
+    assert set(sync.difference(previous, changed)["changes"]) == {"f:0:9"}
+    assert target.layers.active.name == "Overlay" and target.layers[0].frames[1].select
+    assert not target.layers[0].frames[1].drawing.strokes[0].points[2].select
+
+    # The other participant erases, resizes and reorders layers, then clears.
+    dst = target.layers[0].frames[1].drawing
+    dst.remove_strokes(indices=[1])
+    dst.resize_strokes([2, 3])
+    previous = copy(target, data, changed)
+    assert [len(s.points) for s in data.layers[0].frames[1].drawing.strokes] == [2, 3]
+    target.layers[0].frames[1].drawing.remove_strokes()
+    target.layers[0].frames.remove(-7)
+    target.layers.move_top(target.layers[0])
+    previous = copy(target, data, previous)
+    assert data.layers[0].name == "Overlay"
+    assert not len(data.layers[1].frames[0].drawing.strokes)
+
+    # Guard the entire operation, including errors in a later frame.
+    for value in ([-1, ["position"], "", {}], [1, ["position"], "invalid", {}],
+                  [1, ["position"], "", {"material_index": -1}]):
+        malformed = deepcopy(previous)
+        malformed["l:0"]["opacity"] = 0.125
+        malformed["f:1:9"]["strokes"].append(value)
+        reject(pencil.apply, data, malformed, previous)
+        assert state(data) == previous
+    with patch.object(pencil, "_MAX_POINTS", 0):
+        reject(pencil.capture, data)
+    data.layers[0].frames[0].drawing.attributes.new("Keep local", "FLOAT", "POINT")
+    reject(pencil.apply, data, state(monkey))
+    assert "Keep local" in data.layers[0].frames[0].drawing.attributes
+    target.layers.remove(target.layers[0])
+    copy(target, monkey)
+    target.layers.remove(target.layers[0])
+    copy(target, monkey)
+    assert len(monkey.layers) == 0
+    print("Modern Grease Pencil, native sample, layer order, keyframes, changes and erasure passed")
+
+
+if bpy.app.version >= (4, 3, 0):
+    run()
+else:
+    print("Use the legacy Grease Pencil test on Blender 4.2")
