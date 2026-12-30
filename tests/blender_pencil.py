@@ -56,6 +56,39 @@ def line(drawing, length, offset):
     drawing.tag_positions_changed()
 
 
+def native_brush():
+    # Earlier releases expose the operator with no executable background
+    # callback. On 5.3+, replay a real brush and check the new timing/UV data.
+    bpy.ops.object.grease_pencil_add(type="STROKE", location=(0, 0, 0))
+    data = bpy.context.object.data
+    target = pencil.blocks().new("Brush recipient")
+    before = copy(data, target)
+    bpy.ops.ed.undo_push(message="Prepare Grease Pencil")
+    bpy.ops.object.mode_set(mode="PAINT_GREASE_PENCIL")
+    context = bpy.context
+    area = next(a for a in context.screen.areas if a.type == "VIEW_3D")
+    region = next(r for r in area.regions if r.type == "WINDOW")
+    with context.temp_override(area=area, region=region):
+        stroke = []
+        for i in range(10):
+            mouse = (region.width / 2 + i * 5, region.height / 2 + i * 2)
+            step = dict(name="test", is_start=i == 0, location=(0.1 * i, 0, 0),
+                        mouse=mouse, mouse_event=mouse, pressure=1.0, size=120.0,
+                        x_tilt=0, y_tilt=0, time=0.1 * i)
+            if "pen_flip" in bpy.types.OperatorStrokeElement.bl_rna.properties:
+                step["pen_flip"] = False
+            stroke.append(step)
+        assert bpy.ops.grease_pencil.brush_stroke(stroke=stroke) == {"FINISHED"}
+    after = copy(data, target, before)
+    diff = sync.difference(before, after)["changes"]
+    assert len(diff) == 1
+    key, frame = next(iter(diff.items()))
+    assert frame["strokes"][:-1] == before[key]["strokes"]
+    assert frame["strokes"][-1][0] > 1
+    bpy.ops.object.mode_set(mode="OBJECT")
+    print("Native Grease Pencil brush append and replay passed")
+
+
 def run():
     assert bpy.app.background
     blocks = pencil.blocks()
@@ -149,5 +182,7 @@ def run():
 
 if bpy.app.version >= (4, 3, 0):
     run()
+    if bpy.app.version >= (5, 3, 0):
+        native_brush()
 else:
     print("Use the legacy Grease Pencil test on Blender 4.2")

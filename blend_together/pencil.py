@@ -26,7 +26,11 @@ _CURVE = {"material_index": "INT", "cyclic": "BOOLEAN", "start_cap": "INT8",
           "end_cap": "INT8", "softness": "FLOAT", "aspect_ratio": "FLOAT",
           "fill_color": "FLOAT_COLOR", "fill_opacity": "FLOAT", "init_time": "FLOAT",
           "hide_stroke": "BOOLEAN", "fill_id": "INT", "uv_scale": "FLOAT2",
-          "uv_translation": "FLOAT2", "uv_rotation": "FLOAT"}
+          "uv_translation": "FLOAT2", "uv_rotation": "FLOAT", "u_scale": "FLOAT",
+          "u_offset": "FLOAT"}
+_DEFAULTS = {"softness": 0.0, "u_scale": 1.0, "u_offset": 0.0, "aspect_ratio": 1.0,
+             "init_time": 0.0, "uv_rotation": 0.0, "uv_translation": [0.0, 0.0],
+             "uv_scale": [1.0, 1.0], "fill_color": [0.0] * 4}
 _LAYOUT = {"FLOAT_VECTOR": ("vector", 3, "<f4"), "FLOAT_COLOR": ("color", 4, "<f4"),
            "FLOAT2": ("vector", 2, "<f4"), "FLOAT": ("value", 1, "<f4"),
            "INT8": ("value", 1, "i1"), "INT": ("value", 1, "<i4"),
@@ -158,9 +162,15 @@ def _capture_strokes(drawing, counts):
         end = drawing.curve_offsets[i + 1].value
         if not start < end <= total:
             raise ValueError("Invalid Grease Pencil stroke bounds")
-        props = {k: v[i] for k, v in curves.items()}
+        # Blender adds default UV and timing layers to existing strokes the
+        # first time a brush uses them. Keep those older strokes mergeable.
+        props = {k: v[i] for k, v in curves.items() if v[i] != _DEFAULTS.get(k)}
         _check_curves(props)
-        strokes.append([end - start, names, mesh._pack(values[start:end]), props])
+        used = [k for k in names if k in {"position", "radius", "opacity"}
+                or points[k][start:end].any()]
+        rows = (values[start:end] if used == names else
+                np.column_stack([points[k][start:end] for k in used]))
+        strokes.append([end - start, used, mesh._pack(rows), props])
         start = end
     return strokes
 
@@ -223,8 +233,8 @@ def _decode(strokes, budget):
         for k in keys:
             kind = spec[k]
             _, width, dtype = _LAYOUT[kind]
-            default = {"opacity": 1, "radius": 0.01, "aspect_ratio": 1, "uv_scale": 1,
-                       "fill_opacity": 1}.get(k, 0)
+            default = _DEFAULTS.get(k, {"opacity": 1, "radius": 0.01,
+                                        "fill_opacity": 1}.get(k, 0))
             attrs[k] = (domain, kind, np.full((length, width), default, dtype=dtype))
     offset = 0
     for i, (names, values, props) in enumerate(decoded):
