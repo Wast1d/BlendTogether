@@ -17,13 +17,13 @@ import time
 from unittest.mock import patch
 
 SCENARIOS = ("keyed", "object_only", "identity", "reconnect", "palette",
-             "concurrent", "simultaneous")
+             "concurrent", "simultaneous", "mesh_vertices", "mesh_topology")
 LOCAL = "127.0.0.1"
 SCRIPT = Path(__file__).resolve()
 
 
 def launch(blender, scenario):
-    count = 3 if scenario in ("concurrent", "simultaneous") else 2
+    count = 3 if scenario in ("concurrent", "simultaneous", "mesh_vertices") else 2
     with tempfile.TemporaryDirectory() as work:
         with socket.socket() as test:
             test.bind((LOCAL, 0))
@@ -325,11 +325,126 @@ def run_artist():
         result["offsets"] = offsets
         verify({"Camera", "Light", "Cube", "Sketch"})
 
+    def same_mesh():
+        import bmesh
+        from blend_together import editmesh, mesh
+        data = bpy.data.objects["Cube"].data
+        topic = "mesh/Cube"
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="DESELECT")
+        bm = bmesh.from_edit_mesh(data)
+        bm.verts.ensure_lookup_table()
+        chosen = bm.verts[me + 1]
+        chosen.select_set(True)
+        bm.select_history.add(chosen)
+        bmesh.update_edit_mesh(data, destructive=False)
+        bpy.context.view_layer.update()
+        room.process([], time.monotonic())
+        assert not room.replica.waiting and not room.adapter.warnings, room.adapter.warnings
+        barrier("all-in-editor")
+
+        def verify_edit():
+            assert bpy.context.mode == "EDIT_MESH" and data.is_editmode
+            assert not room.deferred and not room.adapter.failures, (room.deferred, room.adapter.failures)
+            state = editmesh.capture(data)
+            assert room.replica.server[topic] == state, [k for k in state if
+                                                        room.replica.server[topic].get(k) != state[k]]
+            assert not room.replica.pending and not room.replica.waiting
+            return state
+
+        def positions():
+            bm.verts.ensure_lookup_table()
+            bm.verts[me + 1].co.x = 5 + me
+            bm.verts[0].co[me] = 10 + me
+            bmesh.update_edit_mesh(data, destructive=False)
+
+        def uv():
+            uv_map = bm.loops.layers.uv.active
+            corner = list(bm.faces)[0].loops[me]
+            corner[uv_map].uv = (0.25, 0.125 * (me + 1))
+            corner[uv_map].pin_uv = True
+            bmesh.update_edit_mesh(data, destructive=False)
+
+        def surface(action):
+            bpy.ops.mesh.select_mode(type="FACE")
+            bpy.ops.mesh.select_all(action="DESELECT")
+            local = bmesh.from_edit_mesh(data)
+            sign = 1 if host else -1
+            face = max(local.faces, key=lambda f: sign * f.calc_center_median().z)
+            face.select_set(True)
+            local.faces.active = face
+            bmesh.update_edit_mesh(data, destructive=False)
+            if action == "extrude":
+                assert bpy.ops.mesh.extrude_region_move(
+                    TRANSFORM_OT_translate={"value": (0, 0, sign)}) == {"FINISHED"}
+            else:
+                assert bpy.ops.mesh.delete(type="ONLY_FACE") == {"FINISHED"}
+
+        if scenario == "mesh_vertices":
+            race("points", positions)
+            verify_edit()
+            bm.verts.ensure_lookup_table()
+            assert tuple(bm.verts[0].co) == (10, 11, 12)
+            assert [v.co.x for v in list(bm.verts)[1:4]] == [5, 6, 7]
+            assert bm.select_history.active == chosen and chosen.select
+            race("uv", uv)
+            verify_edit()
+            uv_map = bm.loops.layers.uv.active
+            loops = list(bm.faces)[0].loops
+            for i in range(3):
+                assert tuple(loops[i][uv_map].uv) == (0.25, 0.125 * (i + 1))
+                assert loops[i][uv_map].pin_uv == (i == me)
+            assert bm.select_history.active == chosen and chosen.select
+            # Keep two recipients in Edit Mode for a preview and an Esc restore.
+            barrier("preview")
+            original_y = bm.verts[1].co.y
+            n = room.replica.revision
+            if host:
+                chosen.co.y = 42
+                bmesh.update_edit_mesh(data, destructive=False)
+                room.process([], time.monotonic(), dragging=True)
+                assert room.replica.waiting
+            revision(n + 1)
+            assert bm.verts[1].co.y == 42
+            barrier("preview seen", pump=False)
+            # Deliver a second artist's edit mid-transform. The host must not
+            # write to the live BMesh until Esc, and Esc must keep their edit.
+            if host:
+                with patch.object(room, "modal_state", return_value=(True, False)):
+                    revision(n + 2)
+                    assert topic in room.deferred and bm.verts[2].co.z != 17
+                chosen.co.y = original_y
+                bmesh.update_edit_mesh(data, destructive=False)
+                room.process([], time.monotonic())
+            elif me == 1:
+                bm.verts[2].co.z = 17
+                bmesh.update_edit_mesh(data, destructive=False)
+                room.process([], time.monotonic())
+            revision(n + 3)
+            assert bm.verts[1].co.y == original_y and bm.verts[2].co.z == 17
+        else:
+            race("extrude", lambda: surface("extrude"))
+            verify_edit()
+            bm = bmesh.from_edit_mesh(data)
+            assert (len(bm.verts), len(bm.edges), len(bm.faces)) == (16, 28, 14)
+            assert sorted(set(v.co.z for v in bm.verts)) == [-2, -1, 1, 2]
+            race("delete", lambda: surface("delete"))
+            verify_edit()
+            bm = bmesh.from_edit_mesh(data)
+            assert len(bm.faces) == 12
+        final = verify_edit()
+        barrier("verify in Edit Mode")
+        bpy.ops.object.mode_set(mode="OBJECT")
+        assert mesh.capture(data) == final
+        result.update(revision=room.replica.revision, geometry=final)
+
     register()
     try:
         prepare()
         if scenario in {"keyed", "object_only"}:
             keyed()
+        elif scenario in {"mesh_vertices", "mesh_topology"}:
+            same_mesh()
         elif scenario == "identity":
             identity()
         elif scenario == "reconnect":

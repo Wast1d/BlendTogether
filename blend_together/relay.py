@@ -24,7 +24,7 @@ import threading
 import time
 from contextlib import suppress
 
-PROTOCOL = 3
+PROTOCOL = 4
 MAX_FRAME = 64 * 1024 * 1024
 MAX_STATE = MAX_FRAME - 64 * 1024  # reserve room for welcome and peer metadata
 MAX_PEERS = 32

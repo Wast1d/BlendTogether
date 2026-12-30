@@ -83,7 +83,7 @@ def capture(data, previous=None):
         bm.to_mesh(scratch)
         return mesh.capture(scratch, previous, owner_index={})
     finally:
-        bpy.data.meshes.remove(scratch)
+        bpy.data.meshes.remove(scratch, do_unlink=False)
 
 
 def _limits(state):

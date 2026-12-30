@@ -109,6 +109,15 @@ def _column(values, previous):
     return packed
 
 
+def column_bytes(packed, size):
+    """Reuse a local, immutable column when preparing sparse attribute updates."""
+    entry = _columns.get(packed)
+    if entry and entry[0].nbytes == size:
+        _columns.move_to_end(packed)
+        return memoryview(entry[0]).cast("B")
+    return memoryview(_unpack(packed, size))
+
+
 def _unpack(value, limit, exact=True):
     if not isinstance(value, str) or len(value) > limit * 2 + 128:
         raise ValueError("Invalid mesh block")

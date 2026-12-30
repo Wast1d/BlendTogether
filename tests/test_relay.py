@@ -20,7 +20,7 @@ import relay
 sys.path.pop(0)
 
 TOKEN = "room token for tests"
-HELLO = dict(type="hello", protocol=3, token=TOKEN, version="4.5", name="Léa")
+HELLO = dict(type="hello", protocol=4, token=TOKEN, version="4.5", name="Léa")
 
 
 class Client:
@@ -82,7 +82,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
 
     async def test_auth_version_and_handshake(self):
-        for bad in (dict(token="wrong"), dict(protocol=1), dict(name=""), dict(version="4")):
+        for bad in (dict(token="wrong"), dict(protocol=1), dict(protocol=3), dict(name=""), dict(version="4")):
             guest = await self.connect()
             guest.send(**{**HELLO, **bad})
             self.assertNotIn(TOKEN, str(await guest.expect("error")))

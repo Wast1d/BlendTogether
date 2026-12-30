@@ -9,7 +9,7 @@ import bpy
 from mathutils import Matrix
 
 from . import animation, curves, editmesh, lattice, mesh, rig, sculpt, shaders, textures
-from . import nodegroups, physics, shared
+from . import live, nodegroups, physics, shared
 from .modifiers import apply_modifiers, capture_modifiers
 
 if bpy.app.version < (4, 3, 0):
@@ -97,6 +97,8 @@ class Scene:
         self.refresh = set()
         self.pending_sculpts = set()
         self.edit_meshes = set()
+        self.recoveries = {}
+        self.audit_index = 0
         self.next_images = self.next_surface = 0
         self.uid = scene.session_uid
         self.moved = set()
@@ -270,7 +272,10 @@ class Scene:
         for obj in selected or (active,):
             if not obj:
                 continue
-            if obj.mode == "EDIT" and obj.type == "LATTICE":
+            if (obj.mode == "EDIT" and obj.type == "MESH" and dragging
+                    and obj.data.name in self.edit_meshes and "mesh/" + obj.data.name not in self.warnings):
+                keys.add("mesh/" + obj.data.name)
+            elif obj.mode == "EDIT" and obj.type == "LATTICE":
                 keys.add("lattice/" + obj.data.name)
             elif obj.mode == "OBJECT" and obj.session_uid in self.ids:
                 keys.add("object/" + self.ids[obj.session_uid])
@@ -294,6 +299,24 @@ class Scene:
                 if all(old.get(k) == v for k, v in props.items()):
                     continue
                 value = {**old, **props}
+            elif key.startswith("mesh/"):
+                data = bpy.data.meshes.get(key[5:])
+                if not local(data):
+                    self.rescan = True
+                    continue
+                try:
+                    if data.is_editmode:
+                        value = live.preview(data, old) if dragging else editmesh.capture(data, old)
+                    elif not dragging:
+                        value = mesh.capture(data, old)
+                    else:
+                        continue
+                    self.warnings.pop(key, None)
+                except APPLY_ERRORS as exc:
+                    self.warnings[key] = str(exc)
+                    continue
+                if value == old:
+                    continue
             elif key.startswith("lattice/"):
                 data = bpy.data.lattices.get(key[8:])
                 if not local(data):
@@ -326,6 +349,14 @@ class Scene:
                         or any(old[k] != new[k] for k in old.keys() - TRANSFORM)):
                     return False
                 targets[topic] = obj
+            elif topic.startswith("mesh/"):
+                data = bpy.data.meshes.get(topic[5:])
+                if not local(data):
+                    return False
+                if not data.is_editmode and (old.get("topology") != new.get("topology") or
+                                              old.get("shape_layout") != new.get("shape_layout")):
+                    return False
+                targets[topic] = None
             elif topic.startswith("lattice/") and old.get("layout") == new.get("layout"):
                 targets[topic] = None
             else:
@@ -336,19 +367,40 @@ class Scene:
                 if obj:
                     write(obj, TRANSFORM, state[topic])
                 else:
-                    self.apply_block("lattice", topic[8:], state[topic], previous[topic])
+                    kind, _, name = topic.partition("/")
+                    self.apply_block(kind, name, state[topic], previous[topic])
             except APPLY_ERRORS as exc:
                 self.failures[topic] = str(exc) or "Unsupported change"
         bpy.context.view_layer.update()
         return True
 
-    def capture(self, previous, full=False, force=False, topics=()):
+    def capture(self, previous, full=False, force=False, topics=(), *, rolling=False):
         scene = self.scene()
         now = time.monotonic()
-        if (previous and not full and not force and not self.rescan and not self.refresh
-                and not self.dirty and not self.pending_sculpts and now < self.next_audit):
-            return self.motion(previous, topics)
-        self.next_audit = now + 0.6
+        if (previous and not full and not force and not self.rescan
+                and not self.pending_sculpts and now < self.next_audit):
+            if not self.refresh and not self.dirty:
+                return self.motion(previous, topics)
+            # Avoid walking every material, collection and modifier on each
+            # brush movement or UV update in an unrelated part of the scene.
+            if (self.dirty and self.dirty <= self.edit_meshes
+                    and self.refresh <= {"mesh/" + n for n in self.dirty}
+                    and all("mesh/" + n in previous and (data := bpy.data.meshes.get(n))
+                            and data.is_editmode and previous.get("slots/" + n, {}).get("names") ==
+                            [m.name if m else "" for m in data.materials] for n in self.dirty)):
+                keys = set(topics) | {"mesh/" + n for n in self.dirty}
+                self.refresh.clear()
+                self.dirty.clear()
+                return self.motion(previous, keys)
+        # Sample one fifth of untouched Object Mode meshes per timer audit.
+        # An explicit snapshot still walks every mesh. Geometry notifications,
+        # remote edits, mode changes and new objects always take priority.
+        if rolling and previous and (full or now >= self.next_audit):
+            names = [k[5:] for k in previous if k.startswith("mesh/")]
+            self.dirty.update(names[self.audit_index::5])
+            self.audit_index = (self.audit_index + 1) % 5
+        if not rolling or full or now >= self.next_audit:
+            self.next_audit = now + 0.6
         self.rescan = False
         self.moved.clear()
         # Build indices once per scan, including off-scene owners of shared meshes.
@@ -362,6 +414,7 @@ class Scene:
                 owners.setdefault(obj.data.session_uid, []).append(obj)
         editing = set()
         result, materials, groups, objects = {}, {}, {}, {}
+        old_warnings = self.warnings.copy()
         self.warnings.clear()
         self.capture_shared(scene, result, previous)
         for obj in list(scene.objects):
@@ -447,7 +500,8 @@ class Scene:
                         self.warnings[topic] = "Publish Dyntopo to send this sculpt"
                         continue
                     editing.add(data.name)
-                    if full or data.name in self.dirty or data.name not in self.edit_meshes:
+                    if (full or force or data.name in self.dirty or data.name not in self.edit_meshes
+                            or topic in old_warnings):
                         try:
                             result[topic] = editmesh.capture(data, previous.get(topic))
                             result[slots] = {"names": [m.name if m else "" for m in data.materials]}
@@ -460,7 +514,10 @@ class Scene:
                     self.dirty.add(data.name)
                     self.pending_sculpts.discard(data.name)
                 result[slots] = {"names": [m.name if m else "" for m in data.materials]}
-                if not full and topic in previous and data.name not in self.dirty and obj.mode != "SCULPT":
+                if ((rolling or not full) and topic in previous and data.name not in self.dirty
+                        and obj.mode != "SCULPT" and not (force and data.shape_keys)):
+                    if topic in old_warnings:
+                        self.warnings[topic] = old_warnings[topic]
                     result[topic] = previous[topic]
                     continue
                 try:
@@ -517,7 +574,7 @@ class Scene:
                 continue
             data = bpy.data.meshes.get(name)
             old = previous.get(topic)
-            if data and (not old or old.get("topology") != values.get("topology")
+            if data and not data.is_editmode and (not old or old.get("topology") != values.get("topology")
                          or old.get("shape_layout") != values.get("shape_layout")):
                 try:
                     mesh.preflight(data, values, old, skins.get(name))
@@ -847,6 +904,9 @@ class Scene:
                     raise ValueError("Unavailable Grease Pencil slots")
             else:
                 data = (bpy.data.curves if kind == "curve_slots" else bpy.data.meshes).get(name)
+            if kind == "mesh" and local(data) and data.is_editmode:
+                editmesh.apply(data, values, previous)
+                return
             if not local(data) or getattr(data, "is_editmode", False):
                 raise ValueError("Missing or busy geometry")
             if kind != "mesh":

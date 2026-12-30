@@ -4,15 +4,15 @@
 
 Sculpt one side of a model while another artist works on its surface, lights or camera. BlendTogether is a self-hosted Blender extension. It runs a small room server from Blender, shows who is working on which object and exchanges edits over a private network. The extension requires no account or external Python packages.
 
-**0.5.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.5 uses protocol 3. Update every client **and the standalone relay** to 0.5.0. An incompatible extension or relay will refuse the connection.
+**0.6.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.6 uses protocol 4. Update every client **and the standalone relay** to 0.6.0. An incompatible extension or relay will refuse the connection.
 
 ## First session
 
-1. Download **blend_together-0.5.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.5.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
+1. Download **blend_together-0.6.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.6.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
 2. Enable **Allow Online Access** under **Preferences → System**. Use the same Blender major and minor version on every machine, for example 5.3.x. Open separate copies of the same .blend with matching assets and names. Start in Object Mode.
 3. In the 3D Viewport or Shader Editor, press **N → Together**. Set a display name. The host enters their own private VPN IPv4 or trusted LAN IPv4, selects **Host a room** and then **Copy invitation**. For two instances on one computer, leave 127.0.0.1. If prompted by your firewall, allow only the intended private network.
 4. Send the invitation privately. Guests choose **Paste invitation → Join room**. Joining can replace matching objects, geometry and materials. Local-only objects are left alone. Check the people list and any skipped items.
-5. Try editing two different Principled BSDF inputs, or move a light while a teammate sculpts. Finish the stroke or transform to allow incoming changes. Return to Object Mode to receive changes to the mesh or lattice you are editing. Watch for pending edits and compare results before saving.
+5. Try editing two different Principled BSDF inputs, or move a light while a teammate sculpts. Finish the stroke or transform to allow incoming changes. Stay in Edit Mode for compatible base meshes. Return to Object Mode for weighted meshes, Multires or a lattice. Watch for pending edits and compare results before saving.
 6. Each participant saves their own file. **End room** closes the hosted server for everyone. Opening another file or leaving the active scene disconnects the session.
 
 **Network rooms require TLS.** The host needs OpenSSL on PATH or Git for Windows. Guests use Blender's Python. Share each new invitation privately, including its secret and pinned certificate fingerprint. For a server behind a router, the optional invite IP changes only the address copied to the clipboard. The add-on does not configure routers. A private VPN is recommended. Localhost rooms can run without TLS. See [security and recovery](SECURITY.md).
@@ -50,14 +50,15 @@ The default sampling interval is **0.04 s**. Change **Interval (s)** in the Toge
 
 - Move, scale or rotate existing objects. Other clients can follow your gesture. Canceling it sends the restored transform. Incoming edits wait while a transform is in progress.
 - Add a lattice and a **Lattice** modifier on a mesh. Select the cage as the modifier target. Moving cage points in Edit Mode updates the evaluated mesh on the other client. Different points merge independently. Resize a cage one artist at a time.
-- Extrude, subdivide or edit UVs on a small base mesh. Changes publish between completed operations in Edit Mode. The preview is limited to 50,000 vertices, 100,000 edges, 50,000 faces, 200,000 corners and 16 MiB of layers. For heavier meshes, weighted meshes and Multires, leave Edit Mode. Use Object Mode to share mesh shape keys. Custom normals remain local.
+- Select the same ordinary cube on both computers and press **Tab** on each. Move different vertices or move one vertex along different axes. Each artist keeps their own selection and UV pins. Vertex motion can preview during a transform up to 20,000 vertices when the indices are stable. Remote changes wait while a local tool owns the mesh.
+- Extrude opposite faces or edit different UV corners. The supported Edit Mode budget is 50,000 vertices, 100,000 edges, 50,000 faces, 200,000 corners and 16 MiB of layers. For heavier meshes, weighted meshes, shape keys and Multires, leave Edit Mode. Custom normals and unsupported layers can prevent updates.
 
 ## What travels
 
 | Area | Shared in this alpha | Local or unsupported |
 | --- | --- | --- |
 | Scene | Transforms, object parenting, collection membership, renames, addition and removal of meshes, cameras, lights, empties, lattices, curves, text and armatures. Active camera, focus target and common object constraints | Collection hierarchy, bone parenting, library overrides, mixed unsupported constraint stacks |
-| Mesh | Base geometry, connectivity, face material indices, UV coordinates, seams, color layers, sharp edges and creases, mesh shape key geometry and values, single-user weighted topology replacements | Custom shape key timing, custom normals and in-progress Edit Mode operations |
+| Mesh | Base geometry, connectivity, face material indices, UV coordinates, seams, color layers, sharp edges and creases, mesh shape key geometry and values, single-user weighted topology replacements | Custom shape key timing, custom normals and unrestricted topology editing |
 | Grease Pencil | Polygonal strokes, erasing, layers, keyframes, thickness, opacity, vertex colors, stroke and fill styles, material slots | Annotations, curves, masks, layer groups, parenting, weights, custom attributes, shared drawings and brush or material texture files |
 | Lattices | Cage resolution, live control points, interpolation, outside mode, weights and mesh modifier targets | Shape keys, weighted multi-user cages and cages above 32,000 points |
 | Curves and text | Classic Bézier, poly and NURBS splines, handles, bevel, taper, formatted text and material slots after Edit Mode | Hair curves, surfaces, custom bevel profiles, multiple text boxes, shape keys and font file transfer |
@@ -82,7 +83,11 @@ The default sampling interval is **0.04 s**. Change **Interval (s)** in the Toge
 
 ## How concurrent editing works
 
-Only changed fields travel after the initial snapshot. A relay assigns increasing revisions. When two edits race, the client merges changes and resubmits against the accepted revision. Separate shader inputs, distinct vertices in the same 256-vertex chunk and independent translation or scale axes in an unchanged parent frame can merge. For competing edits to one vertex, one field, a ramp, an attribute layer or a modifier stack, the first accepted version wins. Connectivity changes are atomic for the whole mesh. Coordinate any remeshing. Conflicts and unsupported updates appear in the sidebar. If data diverges, save separate copies and restart from a reviewed file. Undo is local and can publish another change.
+After the initial snapshot, the relay orders changes by revision. A client with pending edits combines compatible changes and retries. Artists can edit separate shader inputs, different axes of a vertex, different channels in a UV or color layer and independent components of object translation or scale in an unchanged parent frame. Large attribute layers travel in 4 KiB blocks before compression.
+
+Independent topology edits can merge when the surviving vertices are identifiable and the edited regions are disjoint. Opposite extrusions and face deletions are covered. Overlapping edits, ambiguous positions, reordered vertices, shape keys and external skin or Multires dependencies can rule out a merge. Coordinate remeshing with the other artists.
+
+For incompatible edits or two changes to the same coordinate, the first accepted version takes priority. Check the sidebar for conflicts and unsupported changes. On the first eligible conflict per mesh per session, the losing client keeps a local **BT Conflict - …** mesh data-block. To inspect it, save a separate file, disconnect, add an object and select the saved mesh in Object Data Properties. This preserves base mesh data only. It is not a history of all edits. Undo is local and can publish another change.
 
 One server holds one room in memory. It accepts up to 32 connections and a serialized room just under 64 MiB, including compressed mesh blocks and JSON encoding. Start small. Large models, busy scenes and slow networks may stall updates. The Blender timer operates on the main thread. A separate Python process runs the relay.
 

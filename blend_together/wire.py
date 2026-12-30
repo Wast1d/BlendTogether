@@ -13,6 +13,7 @@ import ssl
 import struct
 import time
 
+PROTOCOL = 4
 LIMIT = 64 * 1024 * 1024
 BUDGET = 2 * 1024 * 1024
 HEADER = struct.Struct("!I")
@@ -39,7 +40,7 @@ class Channel:
         self.buffer = bytearray()
         self.pending = bytearray()
         self.write_size = 0
-        self.send(dict(type="hello", protocol=3, name=name, token=token, version=version))
+        self.send(dict(type="hello", protocol=PROTOCOL, name=name, token=token, version=version))
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setblocking(False)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)

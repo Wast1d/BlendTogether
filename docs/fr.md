@@ -1,10 +1,10 @@
 # BlendTogether en français
 
-[Tests de la version 0.5.0](verification-0.5.0-fr.md) · [Mesures de fluidité de la version 0.3.0](verification-0.3.0-fr.md)
+[Tests de la version 0.6.0](verification-0.6.0-fr.md) · [Mesures de fluidité de la version 0.3.0](verification-0.3.0-fr.md)
 
-[ZIP à installer](https://github.com/Wast1d/BlendTogether/releases/download/v0.5.0/blend_together-0.5.0.zip) · [Tests de compatibilité](https://github.com/Wast1d/BlendTogether/actions/workflows/compatibility.yml) · [Code source](../README.md)
+[ZIP à installer](https://github.com/Wast1d/BlendTogether/releases/download/v0.6.0/blend_together-0.6.0.zip) · [Tests de compatibilité](https://github.com/Wast1d/BlendTogether/actions/workflows/compatibility.yml) · [Code source](../README.md)
 
-**Version 0.5.0 alpha.** Installez la version 0.5.0 sur chaque poste et mettez également le relais autonome à jour. Le protocole 3 refuse les versions incompatibles. Travaillez sur des copies séparées et gardez une sauvegarde. À la connexion, les données du salon peuvent remplacer les objets, maillages et matériaux homonymes en mémoire.
+**Version 0.6.0 alpha.** Installez la version 0.6.0 sur chaque poste et mettez également le relais autonome à jour. Le protocole 4 refuse les versions incompatibles. Travaillez sur des copies séparées et gardez une sauvegarde. À la connexion, les données du salon peuvent remplacer les objets, maillages et matériaux homonymes en mémoire.
 
 ## Installer et se connecter
 
@@ -57,20 +57,22 @@ Sur le cube de départ, une personne modifie la rugosité du shader Principled B
 
 **Tester une lattice.** Ajoutez une lattice autour du cube. Sur le cube, ajoutez le modificateur **Lattice**, puis choisissez la cage comme cible. Sélectionnez la cage et déplacez quelques points en mode Édition. L’autre personne doit voir le cube se déformer. Si elle modifie aussi la cage, revenez en mode Objet pour intégrer ses changements. Les points distincts peuvent fusionner. Confiez les changements de résolution à une seule personne à la fois.
 
-**Tester un maillage.** Sur un cube sans clés de forme ni groupes de sommets, effectuez une extrusion, une subdivision ou un changement d’UV. Votre partenaire reçoit les opérations terminées pendant que vous restez en mode Édition. Pour recevoir ses modifications sur le même maillage, revenez en mode Objet.
+**Modifier le même maillage.** Sélectionnez le même cube sans clés de forme ni groupes de sommets sur les deux postes et appuyez chacun sur **Tab**. Déplacez deux sommets distincts, puis essayez **G X** et **G Y** sur le même sommet. Vous pouvez rester en mode Édition tous les deux. Chaque artiste conserve sa sélection et ses épingles UV. Les déplacements peuvent être prévisualisés pendant le geste si le maillage compte au plus 20 000 sommets et que ses indices restent stables. Les modifications reçues pendant votre propre geste attendent sa validation ou son annulation.
 
-Deux personnes peuvent modifier des sommets distincts du même maillage ou des axes différents de déplacement et d’échelle dans un repère inchangé. Si elles modifient exactement le même sommet ou le même champ avant de recevoir le changement de l’autre, la première version acceptée par le relais a priorité. Une modification de topologie concerne le maillage entier. Réservez ce travail à une seule personne à la fois. Les masques, les calques d’attributs, les dégradés et les piles de modificateurs se synchronisent comme des ensembles.
+Les axes d’un sommet et les canaux des coordonnées UV, couleurs et masques se combinent indépendamment. Deux extrusions sur des faces opposées ou des suppressions dans des zones distinctes peuvent aussi fusionner. Les sommets restants doivent être identifiables sans ambiguïté. Réservez les opérations sur la même zone, la réorganisation des sommets et le remaillage à une seule personne à la fois.
+
+**En cas de conflit**, la première modification acceptée par le relais reste prioritaire sur la coordonnée ou la géométrie incompatible. Le panneau signale le conflit. Lors du premier conflit récupérable sur un maillage sans clés de forme, l’extension conserve une copie locale **BT Conflict - …**. Pour la consulter, sauvegardez sous un autre nom, déconnectez-vous, ajoutez un objet maillé et choisissez la copie dans la liste des données de maillage, onglet au triangle vert. Elle reste hors du salon. Elle conserve le maillage de base sans historique des changements suivants, armature ni pile de modificateurs.
 
 ## Limites de cette version
 
 - Les transformations, objets courants, matériaux, nœuds de shaders, UV, couleurs, masques, groupes de faces, lumières et caméras sont couverts en partie. Consultez le [tableau détaillé](../README.md#what-travels).
 - **Lattices** jusqu’à 32 000 points, avec interpolation, poids et modificateur sur les maillages. Les cages avec clés de forme ou données pondérées partagées restent exclues.
-- **Maillages en mode Édition** jusqu’à 50 000 sommets, 100 000 arêtes, 50 000 faces, 200 000 coins et 16 Mio de couches. Au-delà, ou avec des groupes de sommets ou Multires, revenez en mode Objet. Les normales personnalisées restent exclues.
+- **Maillages en mode Édition** jusqu’à 50 000 sommets, 100 000 arêtes, 50 000 faces, 200 000 coins et 16 Mio de couches. Au-delà, ou avec des clés de forme, des groupes de sommets ou Multires, revenez en mode Objet. Les normales personnalisées restent exclues.
 - **Clés de forme** en mode Objet, dans la limite de 512 clés et 8 millions de points cumulés par maillage. Les minutages absolus personnalisés restent locaux. Une suppression distante de clés non animées crée une copie du maillage nommée `BT Backup - …` avec utilisateur fictif. Sur un maillage à clés animées, seuls les ajouts en fin de liste sont permis pour les changements de structure.
 - **Caméra et contraintes** avec sélection de la caméra active, cible de mise au point, copie des transformations, limites, suivi et Child Of. Les piles mixtes contenant une contrainte non prise en charge restent locales.
 - **Courbes et texte** après la sortie du mode Édition. Les courbes Bézier, NURBS et polylignes classiques, le texte formaté et les matériaux sont pris en charge. Installez les mêmes polices sur les deux postes. Les surfaces, les profils personnalisés et les textes à plusieurs cadres restent locaux.
 - **Modificateurs** avec une sélection de réglages pour 30 familles sur les maillages, dont Boolean, Curve, Shrinkwrap et Simple Deform. L’application d’un modificateur sur un maillage pondéré demande un seul propriétaire et des poids cohérents avec la nouvelle géométrie. Les textures et collections référencées doivent exister localement.
-- **Dyntopo** conserve un maillage interne pendant la sculpture. Cliquez sur **Publier et quitter Dyntopo** ou désactivez Dyntopo pour le partager. Une seule personne doit modifier la topologie d’un maillage à la fois.
+- **Dyntopo** conserve un maillage interne pendant la sculpture. Cliquez sur **Publier et quitter Dyntopo** ou désactivez Dyntopo pour le partager. Confiez la topologie de ce maillage à une seule personne pendant la sculpture adaptative.
 - **Multires** transmet la géométrie au niveau le plus détaillé puis réapplique les déplacements. Utilisez un seul modificateur Multires sur un maillage non partagé, avec données intégrées. Revenez en mode Objet pour recevoir les changements. Limites de 8 niveaux et de 2 millions de sommets évalués. La suppression de niveaux reste locale.
 - **Rigging** prend en charge les os, les poses, la hiérarchie, l’IK, les contraintes d’os courantes et les poids. Gardez l’armature visible et sélectionnable. Revenez en mode Objet pour les changements de structure et de poids. Les collections d’os et les scripts de rig restent locaux.
 - **Animation** partage les courbes de l’action active, par canal. Les pilotes, pistes NLA et courbes modifiées ou échantillonnées restent exclus.

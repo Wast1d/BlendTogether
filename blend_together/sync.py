@@ -6,6 +6,8 @@ A patch in flight is never assumed to have succeeded. Each incoming revision
 is folded into both copies before retrying against the new head.
 """
 
+from . import layerwire
+
 MISSING = object()
 
 
@@ -152,7 +154,7 @@ def merge_drawing(base, local, remote, conflicts, topic):
     return {**remote, "strokes": result}
 
 
-def merge(topic, base, local, remote, conflicts, geometry):
+def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=True):
     if local == base or local == remote:
         return remote
     if remote == base:
@@ -168,6 +170,13 @@ def merge(topic, base, local, remote, conflicts, geometry):
     if (base is None or local is None or remote is None or
             any(base.get(k) != local.get(k) or base.get(k) != remote.get(k)
                 for k in structural)):
+        if (allow_topology and geometry is not None and topic.startswith("mesh/")
+                and all(v and not v.get("shape_layout") and isinstance(v.get("topology"), dict)
+                        for v in (base, local, remote))):
+            from . import topomerge
+            combined = topomerge.merge(base, local, remote)
+            if combined is not None:
+                return combined
         conflicts.add(topic)
         return remote
     merged = remote.copy()
@@ -199,6 +208,13 @@ def merge(topic, base, local, remote, conflicts, geometry):
                 if drawing is not None:
                     merged[key] = drawing
                     continue
+            if (topic.startswith("mesh/") and key.startswith("a:") and geometry is not None
+                    and all(isinstance(v, list) for v in (original, ours, theirs))):
+                merged[key], collision = geometry.merge_attribute(
+                    key, original, ours, theirs, base["topology"]["counts"])
+                if collision:
+                    conflicts.add(topic)
+                continue
             if (is_mesh and geometry.is_position(key) and
                     all(isinstance(v, str) for v in (original, ours, theirs))):
                 merged[key], collision = geometry.merge_positions(original, ours, theirs)
@@ -219,12 +235,43 @@ class Replica:
         self.client = welcome["client"]
         self.revision = welcome["revision"]
         self.server = _welcome(welcome["state"])
+        for key in self.server:
+            if key.startswith("mesh/"):
+                self.server[key] = layerwire.expand(self.server[key], geometry)
         self.wanted = self.server.copy()
         self.geometry = geometry
         self.seq = 0
         self.waiting = None
         self.conflicts = set()
         self.pending = set()
+        self.recovery = {}
+
+    def reconcile(self, key, base, local, remote, before=None):
+        if not key.startswith("mesh/"):
+            return merge(key, base, local, remote, self.conflicts, self.geometry)
+        if local == base or local == remote:
+            return remote
+        if remote == base:
+            return local
+        # A remapped vertex order may also need external weights or Multires
+        # grids. Never guess how to reindex those separate channels.
+        def protected(state):
+            return any(topic.startswith("object/") and fields.get("kind") == "MESH"
+                       and fields.get("data") == key[5:]
+                       and ("skin/" + topic[7:] in state or "multires/" + topic[7:] in state)
+                       for topic, fields in state.items())
+
+        changed = (base and local and remote and
+                   (base.get("topology") != local.get("topology")
+                    or base.get("topology") != remote.get("topology")))
+        safe = not changed or not any(protected(s) for s in (self.server, self.wanted, before or {}))
+        conflicts = set()
+        result = merge(key, base, local, remote, conflicts, self.geometry, allow_topology=safe)
+        if conflicts:
+            self.conflicts.update(conflicts)
+            if local and local != result and not local.get("shape_layout"):
+                self.recovery.setdefault(key, local)
+        return result
 
     def observe(self, previous, current):
         # Blender may normalize values or lack a referenced data-block.
@@ -245,8 +292,19 @@ class Replica:
     def outgoing(self):
         if self.waiting is not None or not self.pending:
             return None
-        patch = difference({k: _flat(k, self.server[k]) for k in self.pending if k in self.server},
-                           {k: _flat(k, self.wanted[k]) for k in self.pending if k in self.wanted})
+        before = {k: _flat(k, self.server[k]) for k in self.pending if k in self.server}
+        after = {k: _flat(k, self.wanted[k]) for k in self.pending if k in self.wanted}
+        for key in self.pending:
+            if not key.startswith("mesh/"):
+                continue
+            old, new = before.get(key, {}), after.get(key, {})
+            names = {k for k in old.keys() | new.keys()
+                     if k.startswith("a:") and old.get(k) != new.get(k)}
+            if key in before:
+                before[key] = layerwire.flatten(old, names, self.geometry)
+            if key in after:
+                after[key] = layerwire.flatten(new, names, self.geometry)
+        patch = difference(before, after)
         if not any(patch.values()):
             self.pending.clear()
             return None
@@ -265,7 +323,17 @@ class Replica:
         before = self.server
         affected = message["changes"].keys() | message["remove"].keys() | set(message["drop"])
         drawings = [k for k in affected if k.startswith("pencil/")]
-        wire = before.copy() if drawings else before
+        meshes = {}
+        for key in affected:
+            if key.startswith("mesh/") and key not in message["drop"]:
+                names = layerwire.layers(message["changes"].get(key, {}))
+                names.update(layerwire.layers(message["remove"].get(key, ())))
+                if names:
+                    meshes[key] = names
+        wire = before.copy() if drawings or meshes else before
+        for key, names in meshes.items():
+            if key in before:
+                wire[key] = layerwire.flatten(before[key], names, self.geometry)
         for key in drawings:
             if key in before:
                 wire[key] = _flat(key, before[key])
@@ -273,6 +341,9 @@ class Replica:
         for key in drawings:
             if key in accepted:
                 accepted[key] = _drawing(accepted[key])
+        for key in meshes:
+            if key in accepted:
+                accepted[key] = layerwire.expand(accepted[key], self.geometry, meshes[key])
         self.server = accepted
         self.revision += 1
         if message["client"] == self.client:
@@ -286,8 +357,7 @@ class Replica:
         changed = set()
         for key in affected:
             local = self.wanted.get(key)
-            final = merge(key, before.get(key), local, self.server.get(key),
-                          self.conflicts, self.geometry)
+            final = self.reconcile(key, before.get(key), local, self.server.get(key), before)
             if final != local:
                 changed.add(key)
                 if final is None:

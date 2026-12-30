@@ -68,7 +68,15 @@ def mark_changes(scene, depsgraph):
                 adapter.refresh.add("pencil/" + block.data.name)
             elif block.type == "LATTICE" and change.is_updated_geometry:
                 adapter.moved.add("lattice/" + block.data.name)
-            adapter.mark_object(block, transform=change.is_updated_transform or block.type == "LATTICE")
+            # Blender tags every object for shading after a BMesh export.
+            # Actual materials and node trees have separate notifications.
+            # Leave an unflagged edit to the scheduled scene audit.
+            if (adapter.edit_meshes and change.is_updated_shading and not change.is_updated_geometry
+                    and not change.is_updated_transform and block.session_uid in adapter.ids):
+                continue
+            if not (block.type == "MESH" and block.mode == "EDIT" and change.is_updated_geometry
+                    and block.data.name in adapter.edit_meshes):
+                adapter.mark_object(block, transform=change.is_updated_transform or block.type == "LATTICE")
         elif isinstance(block, (bpy.types.Curve, bpy.types.Material, bpy.types.NodeTree,
                                 bpy.types.Collection, bpy.types.Armature, bpy.types.Light,
                                 bpy.types.Camera, bpy.types.Action, bpy.types.World)):
@@ -316,6 +324,10 @@ class BT_Panel:
             row.prop(cfg, "show_views", text=tr("Views", "Vues"), toggle=True, icon="CAMERA_DATA")
             row.prop(cfg, "show_pointers", text=tr("Pointers", "Curseurs"), toggle=True, icon="CURSOR")
             obj = context.active_object
+            if obj and obj.type == "MESH" and obj.mode == "EDIT":
+                topic = "mesh/" + obj.data.name
+                if topic not in active.deferred and topic not in active.adapter.warnings and topic in room.server:
+                    box.label(text=tr("Shared mesh edits", "Maillage en édition partagée"), icon="MESH_DATA")
             if obj and obj.type == "MESH" and obj.use_dynamic_topology_sculpting:
                 box.operator("blend_together.publish_sculpt",
                              text=tr("Publish and exit Dyntopo", "Publier et quitter Dyntopo"))
@@ -347,6 +359,8 @@ class BT_Panel:
             if room.conflicts:
                 note(layout.box(), tr("Room won concurrent edits on ", "Priorité au salon sur ") +
                      ", ".join(sorted(room.conflicts)[:3]), "ERROR")
+            for name in list(active.adapter.recoveries.values())[:3]:
+                note(layout.box(), tr("Local mesh copy saved as ", "Copie locale du maillage sous ") + name)
             problems = {**active.adapter.warnings, **active.adapter.failures}
             if problems:
                 box = layout.box()

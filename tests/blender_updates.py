@@ -60,6 +60,38 @@ def run():
         cube.data.update()
         bpy.context.view_layer.update()
         assert adapter.capture(updated)["mesh/Cube"] != updated["mesh/Cube"]
+
+        import bmesh
+        for _ in range(9):
+            duplicate = cube.copy()
+            duplicate.data = cube.data.copy()
+            bpy.context.scene.collection.objects.link(duplicate)
+        bpy.context.view_layer.update()
+        state = adapter.capture({}, full=True)
+        with patch.object(scene.mesh, "capture", wraps=scene.mesh.capture) as read:
+            for i in range(5):
+                adapter.next_audit = 0
+                state = adapter.capture(state, full=(i == 4), rolling=True)
+                assert read.call_count == 2 * (i + 1), read.call_count
+            assert len({call.args[0].name for call in read.call_args_list}) == 10
+
+        bpy.ops.object.select_all(action="DESELECT")
+        cube.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.context.view_layer.update()
+        state = adapter.capture(state, full=True)
+        bm = bmesh.from_edit_mesh(cube.data)
+        bm.verts.ensure_lookup_table()
+        adapter.next_audit = time.monotonic() + 30
+        with patch.object(scene.shaders, "capture", side_effect=AssertionError("shader rescan in Edit Mode")):
+            for n in range(3):
+                bm.verts[0].co.z = n + 4
+                bmesh.update_edit_mesh(cube.data, destructive=False)
+                bpy.context.view_layer.update()
+                current = adapter.capture(state, rolling=True)
+                assert current["mesh/Cube"] != state["mesh/Cube"]
+                state = current
+        bpy.ops.object.mode_set(mode="OBJECT")
     finally:
         bpy.app.handlers.depsgraph_update_post.remove(ui.mark_changes)
         ui.active = None

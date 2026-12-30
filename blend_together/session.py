@@ -184,7 +184,7 @@ class Session:
             else:
                 self.adapter.dirty.update(k[5:] for k in self.deferred if k.startswith("mesh/"))
                 self.adapter.refresh.update(self.deferred)
-                current = self.adapter.capture(self.observed, full=full, topics=motion,
+                current = self.adapter.capture(self.observed, full=full, topics=motion, rolling=True,
                                                force=force or (frame != self.last_frame and
                                                                any(k.startswith("anim/") for k in self.observed)))
             # Timeline evaluation isn't a new edit to every animated transform.
@@ -227,8 +227,7 @@ class Session:
                 if dragging or self.busy(key):
                     continue
                 del self.deferred[key]
-                final = sync.merge(key, base, current.get(key), self.replica.wanted.get(key),
-                                   self.replica.conflicts, mesh)
+                final = self.replica.reconcile(key, base, current.get(key), self.replica.wanted.get(key))
                 if final is None:
                     self.replica.wanted.pop(key, None)
                 else:
@@ -279,6 +278,15 @@ class Session:
             if dragging or self.busy(key):
                 self.deferred.setdefault(key, self.observed.get(key))
                 touched.remove(key)
+        # Save at most one local base mesh per affected topic in this
+        # session. A recovery data-block stays out of all scene collections.
+        for topic in touched & self.replica.recovery.keys():
+            fields = self.replica.recovery.pop(topic)
+            if topic not in self.adapter.recoveries:
+                try:
+                    self.adapter.recoveries[topic] = scene.live.backup(topic[5:], fields)
+                except scene.APPLY_ERRORS as exc:
+                    self.adapter.failures["recovery/" + topic] = str(exc)
         if touched and self.adapter.apply_motion(self.replica.wanted, touched, self.observed):
             self.observed = self.adapter.motion(self.observed, touched)
         elif touched:
@@ -322,7 +330,14 @@ class Session:
             return bool(data and data.is_editmode)
         if kind in ("slots", "mesh"):
             data = bpy.data.meshes.get(name)
-            if data and (data.is_editmode or any(
+            if data and data.is_editmode:
+                if kind != "mesh" or key in self.adapter.warnings or key not in self.replica.wanted:
+                    return True
+                if ("slots/" + name in self.replica.wanted and
+                        self.replica.wanted["slots/" + name] != self.observed.get("slots/" + name)):
+                    return True
+                return not scene.editmesh.can_apply(data, self.replica.wanted[key], self.observed.get(key))
+            if data and (any(
                     o.data == data and (o.use_dynamic_topology_sculpting or
                     (o.mode != "OBJECT" and any(m.type == "MULTIRES" for m in o.modifiers)))
                     for o in bpy.data.objects if o.type == "MESH")):
@@ -436,7 +451,14 @@ class Session:
         mode = bpy.context.mode
         finished = self.was_dragging and not dragging
         if self.inbox or (self.replica and (now >= self.next_capture or finished or mode != self.last_mode)):
-            self.process(self.inbox, now, force=finished or mode != self.last_mode, dragging=dragging)
+            edit_finished = finished and mode == self.last_mode == "EDIT_MESH"
+            if edit_finished:
+                # A cancel may not tag the final position as dirty. Sample
+                # every edit cage, without forcing a global shader scan.
+                self.adapter.dirty.update(self.adapter.edit_meshes)
+                self.next_capture = 0
+            self.process(self.inbox, now, force=(finished and not edit_finished) or mode != self.last_mode,
+                         dragging=dragging)
             self.inbox.clear()
             self.backlog = 0
             self.last_mode = mode
@@ -456,6 +478,6 @@ class Session:
                     return False, True
                 if op.bl_idname.startswith("TRANSFORM_OT_"):
                     dragging = True
-        if dragging and bpy.context.mode not in {"OBJECT", "EDIT_LATTICE"}:
+        if dragging and bpy.context.mode not in {"OBJECT", "EDIT_LATTICE", "EDIT_MESH"}:
             return False, True
         return dragging, False
