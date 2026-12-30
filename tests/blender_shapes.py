@@ -61,6 +61,42 @@ def evaluated(obj):
     return coords
 
 
+def destructive_changes():
+    bpy.ops.mesh.primitive_cube_add()
+    source = bpy.context.object
+    target = source.copy()
+    target.data = source.data.copy()
+    bpy.context.collection.objects.link(target)
+    target.data.name = "Keyed"
+    bare = mesh.capture(source.data)
+    initial = set(bpy.data.meshes)
+    source.shape_key_add(name="Basis", from_mix=False)
+    shape = source.shape_key_add(name="Local", from_mix=False)
+    shape.data[3].co.z = 4
+    mesh.apply(target.data, mesh.capture(source.data), bare)
+    shape.name = "Renamed"
+    mesh.apply(target.data, mesh.capture(source.data))
+    shape.value = 0.125
+    mesh.apply(target.data, mesh.capture(source.data), mesh.capture(target.data))
+    keyed = mesh.capture(target.data)
+    assert keyed["shape_layout"] == ["Basis", "Renamed"]
+    source.shape_key_remove(shape)
+    basis = mesh.capture(source.data)
+    mesh.preflight(target.data, basis, keyed)
+    expect_rejection(mesh.apply, target.data, basis | {"kp:0:0": "bad"}, keyed)
+    assert set(bpy.data.meshes) == initial and mesh.capture(target.data) == keyed
+    mesh.apply(target.data, basis, keyed)
+    first, = set(bpy.data.meshes) - initial
+    assert first.use_fake_user and first.name.startswith("BT Backup - Keyed")
+    assert mesh.capture(first) == keyed and mesh.capture(target.data) == basis
+    mesh.apply(target.data, bare, basis)
+    second, = set(bpy.data.meshes) - initial - {first}
+    assert second.use_fake_user and mesh.capture(second) == basis
+    assert mesh.capture(first) == keyed and target.data.shape_keys is None
+    mesh.apply(target.data, bare, bare)
+    assert set(bpy.data.meshes) == initial | {first, second}
+
+
 def shapes():
     bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=4)
     src = bpy.context.object
@@ -137,6 +173,19 @@ def shapes():
     bpy.context.scene.frame_set(5)
     assert target.data.shape_keys.key_blocks["Smile"].value == 0.75
     assert np.allclose(evaluated(src), evaluated(target))
+    # A safe append preserves the existing F-curve. Reorder and rename must
+    # reject before Blender can redirect animation paths to the wrong key.
+    src.shape_key_add(name="Frown", from_mix=False)
+    stable = send()
+    assert animation.capture(target.data.shape_keys) == action
+    meshes = set(bpy.data.meshes)
+    for names in (["Basis", "Frown", "Smile"], ["Basis", "New", "Frown"]):
+        changed = stable | {"shape_layout": names}
+        expect_rejection(mesh.preflight, target.data, changed, stable)
+        expect_rejection(mesh.apply, target.data, changed, stable)
+        assert mesh.capture(target.data) == stable
+        assert animation.capture(target.data.shape_keys) == action
+        assert set(bpy.data.meshes) == meshes
     # A rejected deletion must preserve the existing animation.
     src.shape_key_clear()
     expect_rejection(mesh.apply, target.data, mesh.capture(src.data))
@@ -147,6 +196,10 @@ def shapes():
         path = str(Path(folder) / "keyed.blend")
         assert bpy.ops.wm.save_as_mainfile(filepath=path, check_existing=False) == {"FINISHED"}
         assert bpy.ops.wm.open_mainfile(filepath=path, load_ui=False) == {"FINISHED"}
+        backups = [m for m in bpy.data.meshes if m.name.startswith("BT Backup - Keyed")]
+        assert len(backups) == 2 and all(m.use_fake_user for m in backups)
+        assert any("Renamed" in m.shape_keys.key_blocks
+                   and m.shape_keys.key_blocks["Renamed"].data[3].co.z == 4 for m in backups)
         restored = bpy.data.objects["Receiver"].data
         assert mesh.capture(restored) == expected
         assert animation.capture(restored.shape_keys) == action
@@ -155,5 +208,6 @@ def shapes():
 if __name__ == "__main__":
     assert bpy.app.background and not bpy.data.filepath
     weighted()
+    destructive_changes()
     shapes()
     print("Shape keys, animation, saved geometry and weighted modifier application passed")

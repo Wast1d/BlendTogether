@@ -112,8 +112,10 @@ def prepare(data, owners, state, previous, count, rebuild):
     old = list(keys.key_blocks.keys()) if keys else []
     if keys and (rebuild or not names) and (keys.animation_data or len(keys.keys())):
         raise ValueError("Cannot clear animated or customized shape keys")
-    if keys and keys.animation_data and len(old) > len(names):
-        raise ValueError("Remove shape key animation before removing keys")
+    # Blender retargets F-curves and drivers during an RNA rename. A same-count
+    # reorder could silently move existing animation to a different shape.
+    if keys and keys.animation_data and names[:len(old)] != old:
+        raise ValueError("Animated shape keys can only be appended to the existing layout")
     if names:
         _settings(state.get("shape_settings"))
         if keys and not state["shape_settings"]["relative"] and any(
@@ -138,6 +140,29 @@ def prepare(data, owners, state, previous, count, rebuild):
     if sum(k.startswith(("shape:", "shape_value:", "kp:", "shape_settings")) for k in state) != expected:
         raise ValueError("Unexpected shape key fields")
     return owner, coords, owner.active_shape_key.name if owner.active_shape_key else None
+
+
+def preserve_removed(data, state, previous, rebuild):
+    """Keep displaced shape data recoverable, once per destructive update."""
+    keys = data.shape_keys
+    if not keys:
+        return
+    old = list(keys.key_blocks.keys())
+    names = state["shape_layout"]
+    missing = set(old) - set(names)
+    if not missing:
+        return
+    if len(names) >= len(old) and not rebuild:
+        # A plain rename retains all data and does not merit a duplicate mesh.
+        if previous is None:
+            previous = {}
+            capture(data, previous)
+        if all(state.get(k) == v for k, v in previous.items()
+               if k.startswith(("shape:", "shape_value:", "kp:"))):
+            return
+    backup = data.copy()
+    backup.use_fake_user = True
+    backup.name = "BT Backup - " + data.name
 
 
 def apply(plan, state):

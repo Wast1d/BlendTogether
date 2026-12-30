@@ -362,6 +362,8 @@ def apply(mesh, state, previous=None, skin=None):
     """Apply merged state. Optional previous must be a fresh capture of this mesh."""
     (owners, counts, rebuild, indices, positions, attributes,
      remove, shape_plan, weights) = _prepare(mesh, state, previous, skin)
+    # Backups only belong to a validated commit, never to preflight.
+    shapes.preserve_removed(mesh, state, previous, rebuild)
     if rebuild:
         if mesh.shape_keys:
             owners[0].shape_key_clear()
