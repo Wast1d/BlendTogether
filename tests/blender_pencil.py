@@ -134,6 +134,28 @@ def test_selection_and_cache():
     assert state(target) == props
 
 
+def test_cached_capture():
+    data = pencil.blocks().new("Cached")
+    d = data.layers.new("Layer").frames.new(1).drawing
+    for i in range(3):
+        line(d, 5, i)
+    old = pencil.capture(data)
+    with patch.object(pencil.mesh, "_pack", side_effect=AssertionError("repacked unchanged strokes")):
+        assert pencil.capture(data, old) is old
+    # Change just the middle row, then a stroke property, then append.
+    for edit in (lambda: setattr(d.strokes[1].points[0], "radius", 0.125),
+                 lambda: setattr(d.strokes[0], "cyclic", False),
+                 lambda: line(d, 5, 3)):
+        edit()
+        with patch.object(pencil.mesh, "_pack", wraps=pencil.mesh._pack) as pack:
+            updated = pencil.capture(data, old)
+            assert pack.call_count == 1
+        assert updated != old and updated == pencil.capture(data)
+        old = updated
+    d.resize_strokes([1, 3, 5, 2])
+    assert pencil.capture(data, old) == pencil.capture(data)
+
+
 def native_brush():
     # Earlier releases expose the operator with no executable background
     # callback. On 5.3+, replay a real brush and check the new timing/UV data.
@@ -261,6 +283,7 @@ def run():
 if bpy.app.version >= (4, 3, 0):
     test_wire_replication()
     test_selection_and_cache()
+    test_cached_capture()
     run()
     if bpy.app.version >= (5, 3, 0):
         native_brush()

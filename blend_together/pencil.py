@@ -126,7 +126,31 @@ def _check_points(points, names):
             raise ValueError("Invalid Grease Pencil radius")
 
 
-def _capture_strokes(drawing, counts, buffers):
+class _Strokes(list):
+    """Only snapshots retain local columns. Plain JSON lists never do."""
+    __slots__ = ("names", "offsets", "values", "curves")
+
+    def changed(self, previous):
+        # Compare packed point components in bulk. An ordinary append keeps
+        # the previous offsets and needs a new blob only for the new stroke.
+        mask = np.ones(len(self.offsets) - 1, dtype=bool)
+        if not isinstance(previous, _Strokes) or not previous:
+            return mask
+        common = min(len(previous), len(mask))
+        if (previous.names != self.names or previous.curves.keys() != self.curves.keys()
+                or not np.array_equal(previous.offsets[:common + 1], self.offsets[:common + 1])):
+            return mask
+        end = self.offsets[common]
+        changes = self.values[:end].view("<i4") != previous.values[:end].view("<i4")
+        mask[:common] = np.logical_or.reduceat(changes.ravel(),
+                                               self.offsets[:common] * self.values.shape[1])
+        for key, column in self.curves.items():
+            diff = column[:common] != previous.curves[key][:common]
+            mask[:common] |= diff.any(axis=1) if diff.ndim == 2 else diff
+        return mask
+
+
+def _capture_strokes(drawing, counts, buffers, previous):
     if not drawing or drawing.type != "DRAWING" or drawing.user_count > 1:
         raise ValueError("Grease Pencil drawing references and shared drawings are local")
     n = len(drawing.strokes)
@@ -148,7 +172,7 @@ def _capture_strokes(drawing, counts, buffers):
         elif attr.domain == "POINT" and _POINT.get(name) == attr.data_type:
             points[name] = _column(attr)
         elif attr.domain == "CURVE" and _CURVE.get(name) == attr.data_type:
-            curves[name] = _column(attr).tolist()
+            curves[name] = _column(attr)
         else:
             raise ValueError("Unsupported Grease Pencil attribute " + name)
     names = [name for name in _POINT if name in points]
@@ -156,15 +180,26 @@ def _capture_strokes(drawing, counts, buffers):
         raise ValueError("Missing Grease Pencil position")
     values = np.column_stack([points[k] for k in names])
     _check_points(values, names)
-    strokes = []
+    strokes = _Strokes()
+    strokes.names, strokes.values, strokes.curves = names, values, curves
+    strokes.offsets = np.empty(n + 1, dtype="<i4")
+    drawing.curve_offsets.foreach_get("value", strokes.offsets)
+    if strokes.offsets[0] != 0 or np.any(strokes.offsets[1:] <= strokes.offsets[:-1]):
+        raise ValueError("Invalid Grease Pencil stroke bounds")
+    changed = strokes.changed(previous)
+    if not changed.any() and len(previous) == n:
+        return previous
     start = 0
     for i in range(n):
-        end = drawing.curve_offsets[i + 1].value
-        if not start < end <= total:
-            raise ValueError("Invalid Grease Pencil stroke bounds")
+        end = int(strokes.offsets[i + 1])
+        if not changed[i]:
+            strokes.append(previous[i])
+            start = end
+            continue
         # Blender adds default UV and timing layers to existing strokes the
         # first time a brush uses them. Keep those older strokes mergeable.
-        props = {k: v[i] for k, v in curves.items() if v[i] != _DEFAULTS.get(k)}
+        props = {k: v[i].tolist() for k, v in curves.items()}
+        props = {k: v for k, v in props.items() if v != _DEFAULTS.get(k)}
         _check_curves(props)
         used = [k for k in names if k in {"position", "radius", "opacity"}
                 or points[k][start:end].any()]
@@ -198,7 +233,9 @@ def capture(data, previous=None, *, _buffers=None):
             raise ValueError("Too many Grease Pencil frames")
         for frame in layer.frames:
             key = f"f:{i}:{frame.frame_number}"
-            value = dict(type=frame.keyframe_type, strokes=_capture_strokes(frame.drawing, counts, _buffers))
+            old = previous.get(key, {}).get("strokes") if previous else None
+            value = dict(type=frame.keyframe_type,
+                         strokes=_capture_strokes(frame.drawing, counts, _buffers, old))
             if previous is not None and value == previous.get(key):
                 value = previous[key]
             state[key] = value
@@ -326,7 +363,7 @@ def _write(drawing, old, new, sizes, attrs):
     if not sizes:
         return
     keep = min(count, len(sizes))
-    if keep and any(len(drawing.strokes[i].points) != sizes[i] for i in range(keep)):
+    if keep and any(old[i][0] != sizes[i] for i in range(keep)):
         drawing.resize_strokes(sizes[:keep])
     if len(sizes) > keep:
         drawing.add_strokes(sizes[keep:])
