@@ -56,6 +56,38 @@ class ReplicaTests(unittest.TestCase):
         self.assertEqual(result, new)
         self.assertEqual(conflicts, {"mesh/Stone"})
 
+    def test_cancel_during_inflight_move(self):
+        first = {"material/Stone": {"color": "preview", "rough": 1}}
+        self.rep.observe(self.initial, first)
+        sent = self.rep.outgoing()
+        self.rep.observe(first, self.initial)
+        self.assertIsNone(self.rep.outgoing())
+        self.rep.receive(dict(sent, revision=8, client="me"))
+        restore = self.rep.outgoing()
+        self.assertEqual(restore["changes"], {"material/Stone": {"color": "white"}})
+        self.rep.receive(dict(restore, revision=9, client="me"))
+        self.assertFalse(self.rep.pending)
+        self.assertIsNone(self.rep.outgoing())
+        self.assertEqual(self.rep.server, self.initial)
+
+    def test_dropped_topic_is_retired_and_can_return(self):
+        self.rep.observe(self.initial, {})
+        delete = self.rep.outgoing()
+        self.assertEqual(delete["drop"], ["material/Stone"])
+        self.rep.receive(dict(delete, revision=8, client="me"))
+        self.assertFalse(self.rep.pending)
+        self.rep.observe({}, self.initial)
+        self.assertEqual(self.rep.outgoing()["changes"], self.initial)
+
+    def test_topology_change_beats_concurrent_point(self):
+        for topic in ("lattice/Cage", "curve/Path", "font/Title"):
+            original = {"layout": [2, 2, 2], "p:1": 0}
+            changed = {"layout": [3, 2, 2], "p:1": 1}
+            conflicts = set()
+            self.assertEqual(sync.merge(topic, original, {**original, "p:1": 2},
+                                        changed, conflicts, None), changed)
+            self.assertEqual(conflicts, {topic})
+
     def test_gap(self):
         with self.assertRaises(ValueError):
             self.rep.receive(dict(type="patch", revision=10))

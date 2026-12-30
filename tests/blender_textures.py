@@ -132,6 +132,8 @@ def test_roundtrip(floating, color):
 
 def run():
     assert bpy.app.background and not bpy.data.filepath
+    # No preview cache writes outside the temporary project in background runs.
+    bpy.context.preferences.filepaths.file_preview_type = "NONE"
     bpy.app.handlers.save_pre.append(textures.pack_dirty)
     with tempfile.TemporaryDirectory(dir=ROOT) as folder:
         folder = Path(folder)

@@ -13,6 +13,8 @@ def difference(before, after):
     changes, remove = {}, {}
     for topic, new in after.items():
         old = before.get(topic)
+        if old is new:
+            continue
         if old is None:
             changes[topic] = new
         elif new != old:
@@ -48,7 +50,8 @@ def merge(topic, base, local, remote, conflicts, geometry):
     # be composed field by field. The first accepted version stays visible.
     is_mesh = topic.startswith(("mesh/", "multires/"))
     structural = ("topology",) if is_mesh else {
-        "texture": ("layout",), "skin": ("layout", "groups"), "rig": ("rest",)
+        "texture": ("layout",), "skin": ("layout", "groups"), "rig": ("rest",),
+        "lattice": ("layout",), "curve": ("layout",), "font": ("layout",),
     }.get(topic.partition("/")[0], ())
     if (base is None or local is None or remote is None or
             any(base.get(k) != local.get(k) or base.get(k) != remote.get(k)
@@ -88,6 +91,7 @@ class Replica:
         self.seq = 0
         self.waiting = None
         self.conflicts = set()
+        self.pending = set()
 
     def observe(self, previous, current):
         # Blender may normalize values or lack a referenced data-block.
@@ -99,13 +103,19 @@ class Replica:
         # Drop orphaned data from the in-memory room. Only object removals
         # unlink anything in Blender, and the original data remains recoverable.
         patch["drop"] = [t for t in patch["drop"] if t in self.wanted]
-        self.wanted = updated(self.wanted, patch)
+        if any(patch.values()):
+            self.pending.update(patch["changes"])
+            self.pending.update(patch["remove"])
+            self.pending.update(patch["drop"])
+            self.wanted = updated(self.wanted, patch)
 
     def outgoing(self):
-        if self.waiting is not None:
+        if self.waiting is not None or not self.pending:
             return None
-        patch = difference(self.server, self.wanted)
+        patch = difference({k: self.server[k] for k in self.pending if k in self.server},
+                           {k: self.wanted[k] for k in self.pending if k in self.wanted})
         if not any(patch.values()):
+            self.pending.clear()
             return None
         self.seq += 1
         self.waiting = self.seq
@@ -122,13 +132,17 @@ class Replica:
         before = self.server
         self.server = updated(before, message)
         self.revision += 1
+        affected = message["changes"].keys() | message["remove"].keys() | set(message["drop"])
         if message["client"] == self.client:
             if self.waiting != message["seq"]:
                 raise ValueError("Unexpected acknowledgement")
             self.waiting = None
+            for key in affected:
+                if self.wanted.get(key) == self.server.get(key):
+                    self.pending.discard(key)
             return set()
         changed = set()
-        for key in set(message["changes"]) | set(message["remove"]) | set(message["drop"]):
+        for key in affected:
             local = self.wanted.get(key)
             final = merge(key, before.get(key), local, self.server.get(key),
                           self.conflicts, self.geometry)

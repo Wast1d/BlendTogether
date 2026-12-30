@@ -73,8 +73,8 @@ def modifiers():
     else:
         raise AssertionError("Oversized array accepted")
     assert wire(scene.capture_modifiers(cube)) == reversed_stack
-    unsupported = cube.modifiers.new("Local warp", "SIMPLE_DEFORM")
-    assert scene.capture_modifiers(cube) is None
+    unsupported = cube.modifiers.new("Local warp", "CLOTH")
+    assert any(item["kind"] == "CLOTH" for item in scene.capture_modifiers(cube))
     scene.apply_modifiers(cube, [])
     assert cube.modifiers.get("Local warp") == unsupported
     cube.modifiers.clear()

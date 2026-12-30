@@ -4,37 +4,49 @@
 
 Sculpt one side of a model while another artist works on its surface, lights or camera. BlendTogether is a self-hosted Blender extension. It runs a small room server from Blender, shows who is working on which object and exchanges edits over a private network. The extension requires no account or external Python packages.
 
-**0.2.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.2 uses protocol 2. Update the extension and relay together.
+**0.3.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.3 uses protocol 2. Install the same extension version on all clients to share the new data types.
 
 ## First session
 
-1. Download **blend_together-0.2.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.2.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
+1. Download **blend_together-0.3.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.3.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
 2. Enable **Allow Online Access** under **Preferences → System**. Use the same Blender major and minor version on every machine, for example 5.3.x. Open separate copies of the same .blend with matching assets and names. Start in Object Mode.
 3. In the 3D Viewport or Shader Editor, press **N → Together**. Set a display name. The host enters their own private VPN IPv4 or trusted LAN IPv4, selects **Host a room** and then **Copy invitation**. For two instances on one computer, leave 127.0.0.1. If prompted by your firewall, allow only the intended private network.
 4. Send the invitation privately. Guests choose **Paste invitation → Join room**. Joining can replace matching objects, geometry and materials. Local-only objects are left alone. Check the people list and any skipped items.
-5. Try editing two different Principled BSDF inputs, or move a light while a teammate sculpts. Finish the stroke or transform to allow incoming changes. Return to Object Mode to share Edit Mode work or receive topology changes. Watch for pending edits and compare results before saving.
+5. Try editing two different Principled BSDF inputs, or move a light while a teammate sculpts. Finish the stroke or transform to allow incoming changes. Return to Object Mode to receive changes to the mesh or lattice you are editing. Watch for pending edits and compare results before saving.
 6. Each participant saves their own file. **End room** closes the hosted server for everyone. Opening another file or leaving the active scene disconnects the session.
 
 **Network rooms require TLS.** The host needs OpenSSL on PATH or Git for Windows. Guests use Blender's Python. Share each new invitation privately, including its secret and pinned certificate fingerprint. For a server behind a router, the optional invite IP changes only the address copied to the clipboard. The add-on does not configure routers. A private VPN is recommended. Localhost rooms can run without TLS. See [security and recovery](SECURITY.md).
 
 For a standalone server **all** artists choose Join room. The first client publishes the initial scene. Later clients receive the room state. The room owner provides an invitation containing the address each artist can reach.
 
+## Motion and modeling
+
+The default sampling interval is **0.04 s**. Change **Interval (s)** in the Together sidebar during a session. Try 0.08 s for a slower machine. A lower value requests more samples. Actual delivery depends on Blender's timer, scene evaluation, network latency and outstanding updates.
+
+- Move, scale or rotate existing objects. Other clients can follow your gesture. Canceling it sends the restored transform. Incoming edits wait while a transform is in progress.
+- Add a lattice and a **Lattice** modifier on a mesh. Select the cage as the modifier target. Moving cage points in Edit Mode updates the evaluated mesh on the other client. Different points merge independently. Resize a cage one artist at a time.
+- Extrude, subdivide or edit UVs on a small base mesh. Changes publish between completed operations in Edit Mode. The preview is limited to 50,000 vertices, 100,000 edges, 50,000 faces, 200,000 corners and 16 MiB of layers. For heavier meshes, weighted meshes and Multires, leave Edit Mode. Custom normals and shape-key geometry remain unsupported.
+
 ## What travels
 
 | Area | Shared in this alpha | Local or unsupported |
 | --- | --- | --- |
-| Scene | Transforms, object parenting, collection membership, renames, addition and removal of meshes, cameras, lights, empties and armatures | Collection hierarchy, bone parenting, library overrides, object constraints, simulation and render settings |
+| Scene | Transforms, object parenting, collection membership, renames, addition and removal of meshes, cameras, lights, empties, lattices, curves, text and armatures | Collection hierarchy, bone parenting, library overrides, object constraints, simulation and render settings |
 | Mesh | Base geometry, connectivity, face material indices, UV coordinates, seams, color layers, sharp edges and creases | Shape key geometry, custom normals and in-progress Edit Mode operations |
+| Lattices | Cage resolution, live control points, interpolation, outside mode, weights and mesh modifier targets | Shape keys, weighted multi-user cages and cages above 32,000 points |
+| Curves and text | Classic Bézier, poly and NURBS splines, handles, bevel, taper, formatted text and material slots after Edit Mode | Hair curves, surfaces, custom bevel profiles, multiple text boxes, shape keys and font file transfer |
 | Sculpt | Fixed-topology positions, masks, face sets, Dyntopo checkpoints and Multires displacements | Active Dyntopo BMesh, custom brushes, stroke history and external Multires storage |
 | Shading | Built-in shader nodes, links, input values, ramps, curves, layouts, material slots, existing group internals, world and light node trees | New group interfaces, scripts, custom nodes, Geometry Nodes graphs |
 | Textures | Referenced still images, packed and generated images, painted pixels in 128 × 128 tiles | UDIM sets, sequences, movies, external file paths and multiview |
 | Rigging | Rest bones, parenting, poses, IK and common pose constraints, weight groups and Armature modifiers | Bone collections, rig scripts, arbitrary custom properties, mixed unsupported constraint stacks |
 | Animation | Active Action F-curves, including keyframes, interpolation and handles on supported object, bone, shape key, camera, light and shader properties | Drivers, NLA strips, modified or sampled curves, shared slots and playback synchronization |
-| Modifiers | Selected settings of Bevel, Mirror, Solidify, Subdivision Surface, Array, Smooth, Decimate, Triangulate and Weighted Normal on supported stacks | Mixed unsupported stacks, object references, arbitrary settings and high amplification settings |
+| Modifiers | Selected properties in [30 mesh modifier families](blend_together/modifiers.py), including Lattice, Curve, Boolean, Shrinkwrap, Simple Deform and fixed-count Array. Local-only entries can coexist with shared modifiers | Bound caches, custom falloffs and profiles, arbitrary fields, excessive subdivision or repetition |
+| Geometry Nodes | Numeric, vector, color, rotation and boolean inputs on matching existing modifiers and groups | Graph transfer, attributes, bakes, files and creation of new groups |
 | Team | Display name, active object, mode and connection status | Chat, viewports, selection, matching undo histories and persistent accounts |
 
 ## Working with detailed assets
 
+- **Curves and text** support up to 32,768 points, 1,024 splines or 8,192 characters. Install the same fonts on both machines. Modifier texture and collection references require matching local data. Use the same names for referenced objects.
 - **Dyntopo** uses a private sculpt mesh while active. Use **Publish and exit Dyntopo** to flush the geometry, or disable Dyntopo yourself. Only one person should change the topology of a given mesh at once.
 - **Multires** uses the finest evaluated surface and Blender's native reshape operation. Keep a single-user mesh with a standalone, internally stored Multires modifier. Complete the stroke and return to Object Mode on both ends for reliable exchange. Up to 8 levels and 2 million evaluated vertices are permitted. Destructive level removal stays local.
 - **Animation and rigs** use a channel per curve and a single rest skeleton per armature. Use visible, single-user rigs, return to Object Mode for rest and skin edits, and coordinate bone renames. Use matching shape keys, group interfaces and other dependencies. View playback and undo are local.
@@ -45,7 +57,7 @@ For a standalone server **all** artists choose Join room. The first client publi
 
 Only changed fields travel after the initial snapshot. A relay assigns increasing revisions. When two edits race, the client merges changes and resubmits against the accepted revision. Separate shader inputs and distinct vertices in the same 256-vertex chunk can merge. For competing edits to one vertex, one field, a ramp, an attribute layer or a modifier stack, the first accepted version wins. Connectivity changes are atomic for the whole mesh. Coordinate any remeshing. Conflicts and unsupported updates appear in the sidebar. If data diverges, save separate copies and restart from a reviewed file. Undo is local and can publish another change.
 
-One server holds one room in memory. It accepts up to 32 connections and a serialized room just under 64 MiB, including compressed mesh blocks and JSON encoding. These are limits, not performance targets. Start small. Large models, busy scenes and slow networks may stall updates. The default sampling interval is 0.2 s. The Blender timer operates on the main thread. A separate Python process runs the relay.
+One server holds one room in memory. It accepts up to 32 connections and a serialized room just under 64 MiB, including compressed mesh blocks and JSON encoding. These are limits, not performance targets. Start small. Large models, busy scenes and slow networks may stall updates. The Blender timer operates on the main thread. A separate Python process runs the relay.
 
 ## Compatibility and development
 

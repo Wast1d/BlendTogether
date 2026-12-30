@@ -1,8 +1,10 @@
 # BlendTogether en français
 
-[ZIP à installer](https://github.com/Wast1d/BlendTogether/releases/download/v0.2.0/blend_together-0.2.0.zip) · [Tests de compatibilité](https://github.com/Wast1d/BlendTogether/actions/workflows/compatibility.yml) · [Code source](../README.md)
+[Bilan des tests et mesures de fluidité de la version 0.3.0](verification-0.3.0-fr.md)
 
-**Version 0.2.0 alpha.** Chaque participant et le relais doivent utiliser le protocole 2. Mettez tous les postes à jour. Travaillez sur des copies séparées et gardez une sauvegarde. À la connexion, les données du salon peuvent remplacer les objets, maillages et matériaux homonymes en mémoire.
+[ZIP à installer](https://github.com/Wast1d/BlendTogether/releases/download/v0.3.0/blend_together-0.3.0.zip) · [Tests de compatibilité](https://github.com/Wast1d/BlendTogether/actions/workflows/compatibility.yml) · [Code source](../README.md)
+
+**Version 0.3.0 alpha.** Chaque participant et le relais doivent utiliser le protocole 2. Mettez tous les postes à jour. Travaillez sur des copies séparées et gardez une sauvegarde. À la connexion, les données du salon peuvent remplacer les objets, maillages et matériaux homonymes en mémoire.
 
 ## Installer et se connecter
 
@@ -20,13 +22,23 @@
 
 ## Un premier essai à deux
 
-Sur le cube de départ, une personne modifie la rugosité du shader Principled BSDF et l’autre son paramètre métallique. Les deux valeurs doivent se retrouver sur les deux postes. Sur un maillage plus dense, essayez ensuite de sculpter deux zones distinctes. Terminez votre geste pour laisser passer les changements distants. En mode Édition, revenez en mode Objet pour envoyer le résultat.
+Sur le cube de départ, une personne modifie la rugosité du shader Principled BSDF et l’autre son paramètre métallique. Les deux valeurs doivent se retrouver sur les deux postes. Sur un maillage plus dense, essayez ensuite de sculpter deux zones distinctes. Terminez votre geste pour laisser passer les changements distants. Les transformations d’objets en cours sont visibles chez votre partenaire. Si vous annulez avec Échap, l’objet reprend sa position initiale sur les deux postes.
+
+**Réglage de la fluidité.** L’intervalle par défaut est de **0,04 s**. Vous pouvez le modifier dans le panneau Together sans quitter le salon. Essayez 0,08 s si la scène est lourde. Le délai réel dépend de la scène, de Blender et de la connexion.
+
+**Tester une lattice.** Ajoutez une lattice autour du cube. Sur le cube, ajoutez le modificateur **Lattice**, puis choisissez la cage comme cible. Sélectionnez la cage et déplacez quelques points en mode Édition. L’autre personne doit voir le cube se déformer. Si elle modifie aussi la cage, revenez en mode Objet pour intégrer ses changements. Les points distincts peuvent fusionner. Confiez les changements de résolution à une seule personne à la fois.
+
+**Tester un maillage.** Sur un cube sans clés de forme ni groupes de sommets, effectuez une extrusion, une subdivision ou un changement d’UV. Votre partenaire reçoit les opérations terminées pendant que vous restez en mode Édition. Pour recevoir ses modifications sur le même maillage, revenez en mode Objet.
 
 Deux personnes peuvent modifier des sommets distincts du même maillage. Si elles modifient exactement le même sommet ou le même champ avant de recevoir le changement de l’autre, la première version acceptée par le relais a priorité. Une modification de topologie concerne le maillage entier. Réservez ce travail à une seule personne à la fois. Les masques, les calques d’attributs, les dégradés et les piles de modificateurs se synchronisent comme des ensembles.
 
 ## Limites de cette version
 
 - Les transformations, objets courants, matériaux, nœuds de shaders, UV, couleurs, masques, groupes de faces, lumières et caméras sont couverts en partie. Consultez le [tableau détaillé](../README.md#what-travels).
+- **Lattices** jusqu’à 32 000 points, avec interpolation, poids et modificateur sur les maillages. Les cages avec clés de forme ou données pondérées partagées restent exclues.
+- **Maillages en mode Édition** jusqu’à 50 000 sommets, 100 000 arêtes, 50 000 faces, 200 000 coins et 16 Mio de couches. Au-delà, ou avec des groupes de sommets ou Multires, revenez en mode Objet. La géométrie des clés de forme et les normales personnalisées restent exclues.
+- **Courbes et texte** après la sortie du mode Édition. Les courbes Bézier, NURBS et polylignes classiques, le texte formaté et les matériaux sont pris en charge. Installez les mêmes polices sur les deux postes. Les surfaces, les profils personnalisés et les textes à plusieurs cadres restent locaux.
+- **Modificateurs** avec une sélection de réglages pour 30 familles sur les maillages, dont Boolean, Curve, Shrinkwrap et Simple Deform. Certains réglages de Geometry Nodes sont partagés si le modificateur et son groupe existent déjà des deux côtés. Les textures et collections référencées doivent exister localement.
 - **Dyntopo** conserve un maillage interne pendant la sculpture. Cliquez sur **Publier et quitter Dyntopo** ou désactivez Dyntopo pour le partager. Une seule personne doit modifier la topologie d’un maillage à la fois.
 - **Multires** transmet la géométrie au niveau le plus détaillé puis réapplique les déplacements. Utilisez un seul modificateur Multires sur un maillage non partagé, avec données intégrées. Revenez en mode Objet pour recevoir les changements. Limites de 8 niveaux et de 2 millions de sommets évalués. La suppression de niveaux reste locale.
 - **Rigging** prend en charge les os, les poses, la hiérarchie, l’IK, les contraintes d’os courantes et les poids. Gardez l’armature visible et sélectionnable. Revenez en mode Objet pour les changements de structure et de poids. Les collections d’os et les scripts de rig restent locaux.

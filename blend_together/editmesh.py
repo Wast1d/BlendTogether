@@ -55,6 +55,8 @@ def capture(data, previous=None):
     if (not isinstance(data, bpy.types.Mesh) or not data.is_editmode
             or not data.is_editable or data.library or data.override_library or data.shape_keys):
         raise ValueError("Expected a local edit mesh without shape keys")
+    if any(w.modal_operators for w in bpy.context.window_manager.windows):
+        raise ValueError("Waiting for the active operator to finish")
     bm = bmesh.from_edit_mesh(data)
     _check(data, bm)
     scratch = bpy.data.meshes.new(".BlendTogether-edit")

@@ -8,7 +8,8 @@ import uuid
 import bpy
 from mathutils import Matrix
 
-from . import animation, mesh, rig, sculpt, shaders, textures
+from . import animation, curves, editmesh, lattice, mesh, rig, sculpt, shaders, textures
+from .modifiers import apply_modifiers, capture_modifiers
 
 OBJECT = ("rotation_mode", "location", "rotation_euler", "rotation_quaternion",
           "rotation_axis_angle", "scale", "color", "hide_render", "display_type",
@@ -18,24 +19,9 @@ LIGHT = ("type", "color", "energy", "use_shadow", "shadow_soft_size", "angle",
 CAMERA = ("type", "lens", "sensor_fit", "sensor_width", "sensor_height", "shift_x",
           "shift_y", "ortho_scale", "clip_start", "clip_end", "display_size")
 DOF = ("use_dof", "focus_distance", "aperture_fstop", "aperture_blades", "aperture_ratio")
-MODIFIERS = {
-    "BEVEL": ("affect", "offset_type", "width", "segments", "profile", "limit_method",
-              "angle_limit", "use_clamp_overlap", "harden_normals"),
-    "MIRROR": ("use_axis", "use_bisect_axis", "use_bisect_flip_axis", "use_clip",
-               "use_mirror_merge", "merge_threshold"),
-    "SOLIDIFY": ("thickness", "offset", "use_even_offset", "use_rim", "use_rim_only"),
-    "SUBSURF": ("subdivision_type", "levels", "render_levels", "show_only_control_edges"),
-    "ARRAY": ("count", "use_relative_offset", "relative_offset_displace",
-              "use_constant_offset", "constant_offset_displace", "use_merge_vertices"),
-    "SMOOTH": ("factor", "iterations", "use_x", "use_y", "use_z"),
-    "DECIMATE": ("decimate_type", "ratio", "iterations", "angle_limit"),
-    "TRIANGULATE": ("quad_method", "ngon_method", "min_vertices"),
-    "WEIGHTED_NORMAL": ("mode", "weight", "keep_sharp"),
-}
-MOD_FLAGS = ("show_viewport", "show_render", "show_in_editmode")
-# Limit amplification from a single remote change. This is a trusted-team tool.
-LIMITS = {"levels": 4, "render_levels": 6, "segments": 64, "count": 128, "iterations": 100}
-DATA = {"MESH": "meshes", "LIGHT": "lights", "CAMERA": "cameras", "ARMATURE": "armatures"}
+TRANSFORM = OBJECT[:6]
+DATA = {"MESH": "meshes", "LIGHT": "lights", "CAMERA": "cameras", "ARMATURE": "armatures",
+        "LATTICE": "lattices", "CURVE": "curves", "FONT": "curves"}
 
 
 def plain(v):
@@ -57,8 +43,6 @@ def write(owner, keys, values):
         v = values[k]
         if plain(getattr(owner, k)) == v:
             continue
-        if k in LIMITS and v > LIMITS[k]:
-            raise ValueError(f"{k} exceeds preview limit {LIMITS[k]}")
         setattr(owner, k, v)
 
 
@@ -71,35 +55,6 @@ def block_name(name):
     if not isinstance(name, str) or not name or "\0" in name or len(name.encode()) >= limit:
         raise ValueError("Invalid data-block name")
     return name
-
-
-def capture_modifiers(obj):
-    if any(m.type not in MODIFIERS for m in obj.modifiers):
-        return None
-    return [dict(name=m.name, kind=m.type, props=read(m, MOD_FLAGS + MODIFIERS[m.type]))
-            for m in obj.modifiers]
-
-
-def apply_modifiers(obj, stack):
-    if stack is None or any(m.type not in MODIFIERS for m in obj.modifiers):
-        return
-    if len(stack) > 32 or any(item["kind"] not in MODIFIERS for item in stack):
-        raise ValueError("Unsupported modifier stack")
-    for item in stack:
-        block_name(item["name"])
-        for key, limit in LIMITS.items():
-            if item["props"].get(key, 0) > limit:
-                raise ValueError(f"Modifier {key} exceeds preview limit {limit}")
-    names = {m["name"]: m["kind"] for m in stack}
-    for mod in list(obj.modifiers):
-        if names.get(mod.name) != mod.type:
-            obj.modifiers.remove(mod)
-    for i, item in enumerate(stack):
-        name, kind = item["name"], item["kind"]
-        mod = obj.modifiers.get(name) or obj.modifiers.new(name, kind)
-        if obj.modifiers.find(name) != i:
-            obj.modifiers.move(obj.modifiers.find(name), i)
-        write(mod, MOD_FLAGS + MODIFIERS[kind], item["props"])
 
 
 def shader_groups(tree, result):
@@ -117,8 +72,12 @@ class Scene:
         self.share_textures = share_textures
         self.refresh = set()
         self.pending_sculpts = set()
+        self.edit_meshes = set()
         self.next_images = self.next_surface = 0
         self.uid = scene.session_uid
+        self.moved = set()
+        self.rescan = False
+        self.next_audit = 0
         self.ids = {}
         self.unlinked = {}
         self.dirty = set()
@@ -222,8 +181,116 @@ class Scene:
             self.next_images = now + 0.8
         self.refresh.clear()
 
-    def capture(self, previous, full=False):
+    def mark_object(self, obj, transform=False):
+        key = self.ids.get(obj.session_uid)
+        if transform and key is not None:
+            self.moved.add("object/" + key)
+        else:
+            self.rescan = True
+
+    def lookup(self, topic, state):
+        fields = state.get(topic)
+        if fields:
+            obj = self.scene().objects.get(fields["name"])
+            if local(obj) and self.ids.get(obj.session_uid) == topic.partition("/")[2]:
+                return obj
+        return None
+
+    def motion(self, previous, topics=(), dragging=False):
+        # Only read existing data. Blender owns the live edit cage during a drag.
+        keys = self.moved.union(topics)
+        self.moved.clear()
+        active = bpy.context.view_layer.objects.active
+        selected = getattr(bpy.context, "selected_objects", None) if dragging else None
+        for obj in selected or (active,):
+            if not obj:
+                continue
+            if obj.mode == "EDIT" and obj.type == "LATTICE":
+                keys.add("lattice/" + obj.data.name)
+            elif obj.mode == "OBJECT" and obj.session_uid in self.ids:
+                keys.add("object/" + self.ids[obj.session_uid])
+        result = previous
+        for key in keys:
+            old = previous.get(key)
+            if old is None:
+                self.rescan = True
+                continue
+            if key.startswith("object/"):
+                obj = self.lookup(key, previous)
+                if not obj:
+                    self.rescan = True
+                    continue
+                props = read(obj, TRANSFORM)
+                if all(old.get(k) == v for k, v in props.items()):
+                    continue
+                value = {**old, **props}
+            elif key.startswith("lattice/"):
+                data = bpy.data.lattices.get(key[8:])
+                if not local(data):
+                    self.rescan = True
+                    continue
+                try:
+                    value = lattice.capture(data, old)
+                except (ValueError, RuntimeError) as exc:
+                    self.warnings[key] = str(exc)
+                    continue
+                if value == old:
+                    continue
+            else:
+                continue
+            if result is previous:
+                result = previous.copy()
+            result[key] = value
+        return result
+
+    def apply_motion(self, state, touched, previous):
+        # A move never needs to recreate a modifier, reparent or relink an object.
+        targets = {}
+        for topic in touched:
+            old, new = previous.get(topic), state.get(topic)
+            if old is None or new is None:
+                return False
+            if topic.startswith("object/"):
+                obj = self.lookup(topic, previous)
+                if (not obj or obj.mode != "OBJECT" or old.keys() != new.keys()
+                        or any(old[k] != new[k] for k in old.keys() - TRANSFORM)):
+                    return False
+                targets[topic] = obj
+            elif topic.startswith("lattice/") and old.get("layout") == new.get("layout"):
+                targets[topic] = None
+            else:
+                return False
+        for topic, obj in targets.items():
+            self.failures.pop(topic, None)
+            try:
+                if obj:
+                    write(obj, TRANSFORM, state[topic])
+                else:
+                    self.apply_block("lattice", topic[8:], state[topic], previous[topic])
+            except (KeyError, AttributeError, RuntimeError, TypeError, ValueError, IndexError) as exc:
+                self.failures[topic] = str(exc) or "Unsupported change"
+        bpy.context.view_layer.update()
+        return True
+
+    def capture(self, previous, full=False, force=False, topics=()):
         scene = self.scene()
+        now = time.monotonic()
+        if (previous and not full and not force and not self.rescan and not self.refresh
+                and not self.dirty and not self.pending_sculpts and now < self.next_audit):
+            return self.motion(previous, topics)
+        self.next_audit = now + 0.6
+        self.rescan = False
+        self.moved.clear()
+        # Build indices once per scan, including off-scene owners of shared meshes.
+        owners, memberships = {}, {}
+        for col in (scene.collection, *scene.collection.children_recursive):
+            label = "" if col == scene.collection else col.name
+            for member in col.objects:
+                memberships.setdefault(member.session_uid, []).append(label)
+        for obj in bpy.data.objects:
+            if obj.type == "MESH":
+                owners.setdefault(obj.data.session_uid, []).append(obj)
+        editing = set()
         result, materials, groups, objects = {}, {}, {}, {}
         self.warnings.clear()
         for obj in list(scene.objects):
@@ -240,9 +307,7 @@ class Scene:
                 fields["inverse"] = plain(obj.matrix_parent_inverse)
             if obj.type == "MESH":
                 fields["modifiers"] = capture_modifiers(obj)
-            fields["collections"] = sorted(
-                "" if col == scene.collection else col.name for col in obj.users_collection
-                if col == scene.collection or col in scene.collection.children_recursive[:])
+            fields["collections"] = sorted(memberships.get(obj.session_uid, ()))
             result[key] = fields
             for slot in obj.material_slots:
                 if local(slot.material):
@@ -260,16 +325,43 @@ class Scene:
                     shader_groups(data.node_tree, groups)
             elif obj.type == "CAMERA":
                 result[topic] = dict(read(data, CAMERA), dof=read(data.dof, DOF))
+            elif obj.type in {"CURVE", "FONT", "LATTICE"}:
+                if obj.type != "LATTICE":
+                    slots = "curve_slots/" + data.name
+                    result[slots] = {"names": [m.name if m else "" for m in data.materials]}
+                    if data.is_editmode:
+                        if topic in previous:
+                            result[topic] = previous[topic]
+                        continue
+                try:
+                    if obj.type == "LATTICE":
+                        result[topic] = lattice.capture(data, previous.get(topic))
+                    else:
+                        result[topic] = curves.capture(data)
+                except (ValueError, RuntimeError, TypeError) as exc:
+                    self.warnings[topic] = str(exc)
+                    if topic in previous:
+                        result[topic] = previous[topic]
             else:
                 slots = "slots/" + data.name
                 if data.is_editmode or obj.use_dynamic_topology_sculpting:
-                    if obj.use_dynamic_topology_sculpting:
-                        self.pending_sculpts.add(data.name)
-                        self.warnings[topic] = "Publish Dyntopo to send this sculpt"
                     for part in (slots, topic):
                         if part in previous:
                             result[part] = previous[part]
+                    if obj.use_dynamic_topology_sculpting:
+                        self.pending_sculpts.add(data.name)
+                        self.warnings[topic] = "Publish Dyntopo to send this sculpt"
+                        continue
+                    editing.add(data.name)
+                    if full or data.name in self.dirty or data.name not in self.edit_meshes:
+                        try:
+                            result[topic] = editmesh.capture(data, previous.get(topic))
+                            result[slots] = {"names": [m.name if m else "" for m in data.materials]}
+                        except (ValueError, RuntimeError, TypeError) as exc:
+                            self.warnings[topic] = str(exc)
                     continue
+                if data.name in self.edit_meshes:
+                    self.dirty.add(data.name)
                 if data.name in self.pending_sculpts:
                     self.dirty.add(data.name)
                     self.pending_sculpts.discard(data.name)
@@ -278,13 +370,11 @@ class Scene:
                     result[topic] = previous[topic]
                     continue
                 try:
-                    result[topic] = mesh.capture(data, previous.get(topic))
+                    result[topic] = mesh.capture(data, previous.get(topic), owners)
                 except ValueError as exc:
                     self.warnings[topic] = str(exc)
                     if topic in previous:
                         result[topic] = previous[topic]
-        self.capture_extras(result, previous, objects, materials, groups, full)
-        self.dirty.clear()
         for name, mat in materials.items():
             result["material/" + name] = shaders.capture(mat)
             shader_groups(mat.node_tree, groups)
@@ -293,6 +383,9 @@ class Scene:
             shader_groups(scene.world.node_tree, groups)
         for name, group in groups.items():
             result["group/" + name] = shaders.capture_tree(group)
+        self.edit_meshes = editing
+        self.capture_extras(result, previous, objects, materials, groups, full)
+        self.dirty.clear()
         return result
 
     def resolve(self, scene, key, values, objects):
@@ -325,7 +418,13 @@ class Scene:
             data_name = block_name(values["data"])
             data = blocks.get(data_name)
             if not data:
-                data = blocks.new(data_name, "POINT") if kind == "LIGHT" else blocks.new(data_name)
+                if kind in ("CURVE", "FONT"):
+                    data = blocks.new(data_name, kind)
+                else:
+                    data = blocks.new(data_name, "POINT") if kind == "LIGHT" else blocks.new(data_name)
+            if kind in ("CURVE", "FONT") and (isinstance(data, bpy.types.TextCurve) != (kind == "FONT")
+                                             or isinstance(data, bpy.types.SurfaceCurve)):
+                raise ValueError("Incompatible curve data")
             if not local(data) and (not obj or data != obj.data):
                 raise ValueError("Cannot replace linked data")
         if not obj:
@@ -379,7 +478,7 @@ class Scene:
         objects = {self.identify(o): o for o in scene.objects if local(o)}
         # Create data-blocks first, then resolve references and copy their contents.
         phases = ("object", "parent", "texture", "group", "material", "slots", "mesh",
-                  "light", "emitter", "camera", "world", "rig", "skin", "multires", "anim")
+                  "lattice", "curve_slots", "curve", "font", "light", "emitter", "camera", "world", "rig", "skin", "multires", "anim")
         by_type = {phase: [] for phase in phases}
         for topic in sorted(touched):
             kind, _, key = topic.partition("/")
@@ -460,11 +559,19 @@ class Scene:
             if not local(mat):
                 raise ValueError("Linked material")
             shaders.apply(mat, values)
-        elif kind in ("mesh", "slots"):
-            data = bpy.data.meshes.get(name)
+        elif kind in ("lattice", "curve", "font"):
+            data = (bpy.data.lattices if kind == "lattice" else bpy.data.curves).get(name)
             if not local(data) or data.is_editmode:
-                raise ValueError("Missing or busy mesh")
-            if kind == "slots":
+                raise ValueError("Missing or busy " + kind)
+            if kind == "lattice":
+                lattice.apply(data, values, previous)
+            else:
+                curves.apply(data, values, previous)
+        elif kind in ("mesh", "slots", "curve_slots"):
+            data = (bpy.data.curves if kind == "curve_slots" else bpy.data.meshes).get(name)
+            if not local(data) or data.is_editmode:
+                raise ValueError("Missing or busy geometry")
+            if kind != "mesh":
                 names = values["names"]
                 if len(names) > 256:
                     raise ValueError("Too many material slots")

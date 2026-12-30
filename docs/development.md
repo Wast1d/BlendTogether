@@ -7,7 +7,7 @@ Use a stock Blender 4.2+ executable with its bundled Python and NumPy. Standalon
 ```sh
 blender -b --factory-startup --offline-mode --command extension validate blend_together
 blender -b --factory-startup --offline-mode --command extension build --source-dir blend_together --output-dir .
-blender -b --factory-startup --offline-mode --command extension validate blend_together-0.2.0.zip
+blender -b --factory-startup --offline-mode --command extension validate blend_together-0.3.0.zip
 ```
 
 The archive is the installable artifact. GitHub source archives include the full project and have a different layout.
@@ -22,11 +22,15 @@ blender -b --factory-startup --online-mode --python-exit-code 1 --python tests/b
 python tests/duet.py blender
 python tests/duet.py blender blender_advanced.py
 python tests/duet.py blender blender_surface_peer.py
+python tests/duet.py blender blender_motion_peer.py
+python tests/duet.py blender blender_modeling_peer.py
 ```
 
-Also run the same headless command for blender_animation.py, blender_rig.py, blender_tools.py, blender_textures.py, blender_sculpt.py and blender_brush.py. The brush script uses native operator replay on Blender 4.4 and later. Older versions run native Dyntopo flood fill and Multires reshape without stroke replay. OpenSSL is needed for network hosting and TLS tests.
+Also run the same headless command for blender_animation.py, blender_rig.py, blender_tools.py, blender_textures.py, blender_sculpt.py, blender_brush.py, blender_lattice.py, blender_modifiers.py, blender_curves.py, blender_editmesh.py and blender_updates.py. The brush script uses native operator replay on Blender 4.4 and later. Older versions run native Dyntopo flood fill and Multires reshape without stroke replay. OpenSSL is needed for network hosting and TLS tests.
 
-Each duet uses loopback, two separate Blender processes with factory data and a supervised relay. The first queues changes against the same revision and tests merging, creation, parenting, renaming and unlinking. The advanced scenario exchanges a posed and skinned armature, keyframes and painted textures over TLS. The surface scenario exchanges an adaptive sculpt and multiresolution displacements. Mouse input, perceived latency, GPU shading, interaction with unrelated add-ons and real WAN connections require separate evaluation.
+Each duet uses loopback, two separate Blender processes with factory data and a supervised relay. The first queues changes against the same revision and tests merging, creation, parenting, renaming and unlinking. The advanced scenario exchanges a posed and skinned armature, keyframes and painted textures over TLS. The surface scenario exchanges an adaptive sculpt and multiresolution displacements. The motion scenario simulates the modal flag and performs six native translations, a cancel and a deferred change to another object. The modeling scenario checks a live deformed mesh, independent corner edits, new curves, text, subdivision and UVs. Mouse input, perceived latency, GPU shading, interaction with unrelated add-ons and real WAN connections require separate evaluation.
+
+Run `blender -b --factory-startup --online-mode --python-exit-code 1 --python tests/bench_scene.py` for local medians in milliseconds. Use the same script and Blender build with each checkout. The fixture has 253 objects, 250 copied meshes and 50 extra materials. `one_move_ms` covers capture, field comparison, patch assembly and a simulated acknowledgement. `with_depsgraph_ms` adds actual Blender evaluation and notifications. `receive_ms` measures applying and reading back an already decoded position. No benchmark opens a socket or measures viewport frames.
 
 The workflow checks Blender's official release directories for the highest stable patch of each series on Linux x64 and verifies the archive SHA-256 before extraction. Run `python scripts/fetch_blender.py --matrix` to see the current list. Keep the extension manifest open-ended and add feature guards and tests as Blender APIs evolve. A failing matrix job requires investigation before claiming support.
 
@@ -56,6 +60,7 @@ For a remote team add `--tls` and set the bind IP to the intended VPN interface.
 - `sculpt.py` handles Dyntopo checkpoints and Multires reshaping. `animation.py` handles legacy and slotted Actions. `rig.py` handles armatures and skin data. `textures.py` validates and packs tiled texture pixels.
 - `wire.py` polls non-blocking sockets on Blender's timer. `session.py` owns the connection, optional child relay, sampling, edit deferral and presence.
 - `sync.py` separates the accepted and locally desired states. A stale patch is rejected and retried after three-way reconciliation. No network thread touches Blender data.
+- `lattice.py` and `curves.py` map control points and layouts. `editmesh.py` reads a bounded copy between operators. `modifiers.py` validates the mesh modifier stack and resolves references after object creation.
 - `scene.py` maps scene data and references. `mesh.py` validates topology and packed arrays. `shaders.py` maps built-in node types and selected RNA properties. `ui.py` registers the sidebar and lifecycle hooks.
 
 Please include Blender version, operating system, exact steps and a minimal disposable project when reporting issues. Remove tokens and private assets first.

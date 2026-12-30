@@ -85,11 +85,11 @@ class Channel:
             self.handshaking = False
         return True
 
-    def poll(self):
+    def flush(self):
         if self.connecting or self.handshaking:
             try:
                 if not self._connect():
-                    return []
+                    return False
             except BaseException:
                 self.close()
                 raise
@@ -103,6 +103,12 @@ class Channel:
                 self.write_size = 0
             except WOULD_BLOCK:
                 pass
+        return True
+
+    def poll(self):
+        self.decoded_bytes = 0
+        if not self.flush():
+            return []
         messages = []
         budget = BUDGET
         while budget > 0 and len(messages) < 64:
@@ -116,6 +122,7 @@ class Channel:
                     del self.buffer[:end]
                     if not isinstance(msg, dict):
                         raise ValueError("Invalid message")
+                    self.decoded_bytes += end
                     messages.append(msg)
                     continue
             try:

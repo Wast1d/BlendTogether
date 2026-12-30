@@ -119,6 +119,29 @@ def run():
     peer.until("combined deformation", lambda: not session.deferred and
                np.allclose(positions(cube), final.ravel()))
     check_objects(cube)
+    # Share a topology change and a UV edit after the operators finish, while
+    # the host is still editing the mesh and the guest sees the lattice stack.
+    if peer.host:
+        import bmesh
+        bpy.ops.object.select_all(action="DESELECT")
+        cube.select_set(True)
+        bpy.context.view_layer.objects.active = cube
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="SELECT")
+        assert bpy.ops.mesh.subdivide(number_cuts=1) == {"FINISHED"}
+        bm = bmesh.from_edit_mesh(cube.data)
+        first = next(iter(bm.faces)).loops[0]
+        first[bm.loops.layers.uv.active].uv = (0.3125, 0.6875)
+        bmesh.update_edit_mesh(cube.data)
+        bpy.context.view_layer.update()
+        peer.wait("mesh")
+        assert cube.mode == "EDIT"
+        bpy.ops.object.mode_set(mode="OBJECT")
+    else:
+        peer.until("live subdivision", lambda: len(cube.data.vertices) == 26 and
+                   tuple(cube.data.uv_layers[0].uv[0].vector) == (0.3125, 0.6875))
+        assert len(cube.data.polygons) == 24 and cube.modifiers["Warp"].object == obj
+        peer.signal("mesh")
     assert not session.adapter.failures and not session.replica.conflicts
     if not peer.host:
         peer.wait("ok")

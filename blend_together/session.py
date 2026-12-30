@@ -72,7 +72,7 @@ class Host:
 
 
 class Session:
-    def __init__(self, ip, port, name, token, host=False, interval=0.2,
+    def __init__(self, ip, port, name, token, host=False, interval=0.04,
                  share_textures=False, fingerprint="", tls=False):
         if not bpy.app.online_access:
             raise RuntimeError("Enable Allow Online Access in Preferences > System")
@@ -87,6 +87,8 @@ class Session:
         self.interval = interval
         self.started = time.monotonic()
         self.next_capture = self.next_full = 0
+        self.was_dragging = False
+        self.last_mode = bpy.context.mode
         self.last_presence = None
         self.presence = {}
         self.peers = {}
@@ -105,23 +107,44 @@ class Session:
             self.host.close()
         self.token = ""
 
-    def process(self, messages, now):
-        touched = set()
-        # Read before applying incoming updates, including edits made while waiting
-        # for an acknowledgement. Never echo Blender's own value normalization.
-        full = now >= self.next_full
-        if self.replica:
+    def process(self, messages, now, *, force=True, dragging=False):
+        # Acknowledgements should neither force a full sample nor postpone
+        # the next one. Coalesce newer local edits behind one in-flight patch.
+        if (self.replica and not force and now < self.next_capture and
+                all(m["type"] == "retry" or (m["type"] == "patch" and
+                    m["client"] == self.replica.client) for m in messages)):
             for msg in messages:
-                if msg["type"] == "patch":
-                    for topic in msg["changes"].keys() | msg["remove"].keys() | set(msg["drop"]):
+                self.replica.receive(msg)
+            self.publish()
+            return
+        touched = set()
+        # Read before applying incoming updates. Only sample motion during a
+        # transform, then reconcile any remote edits after confirm or cancel.
+        full = not dragging and now >= self.next_full
+        if self.replica:
+            motion = set()
+            for msg in messages:
+                if msg["type"] != "patch" or msg["client"] == self.replica.client:
+                    continue
+                for topic in msg["changes"].keys() | msg["remove"].keys() | set(msg["drop"]):
+                    if (topic in self.observed and topic in msg["changes"] and topic not in msg["remove"]
+                            and (topic.startswith("lattice/") or
+                                 topic.startswith("object/") and
+                                 msg["changes"][topic].keys() <= set(scene.TRANSFORM))):
+                        motion.add(topic)
+                    else:
                         self.adapter.refresh.add(topic)
                         if topic.startswith("mesh/"):
                             self.adapter.dirty.add(topic[5:])
-            self.adapter.dirty.update(k[5:] for k in self.deferred if k.startswith("mesh/"))
-            self.adapter.refresh.update(self.deferred)
-            current = self.adapter.capture(self.observed, full=full)
-            # Timeline evaluation isn't a new edit to every animated transform.
             frame = bpy.context.scene.frame_current_final
+            if dragging:
+                current = self.adapter.motion(self.observed, motion, dragging=True)
+            else:
+                self.adapter.dirty.update(k[5:] for k in self.deferred if k.startswith("mesh/"))
+                self.adapter.refresh.update(self.deferred)
+                current = self.adapter.capture(self.observed, full=full, topics=motion,
+                                               force=force or frame != self.last_frame)
+            # Timeline evaluation isn't a new edit to every animated transform.
             if frame != self.last_frame:
                 for key in current:
                     if key.startswith("anim/"):
@@ -132,7 +155,7 @@ class Session:
                                 self.observed[target] = current[target]
                 self.last_frame = frame
             for key, base in list(self.deferred.items()):
-                if self.busy(key):
+                if dragging or self.busy(key):
                     continue
                 del self.deferred[key]
                 final = sync.merge(key, base, current.get(key), self.replica.wanted.get(key),
@@ -141,15 +164,20 @@ class Session:
                     self.replica.wanted.pop(key, None)
                 else:
                     self.replica.wanted[key] = final
+                self.replica.pending.add(key)
                 touched.add(key)
                 if key in current:
                     self.observed[key] = current[key]
                 else:
                     self.observed.pop(key, None)
-            old = {k: v for k, v in self.observed.items() if k not in self.deferred}
-            new = {k: v for k, v in current.items() if k not in self.deferred}
-            self.replica.observe(old, new)
-            self.observed = current
+            if current is not self.observed:
+                if self.deferred:
+                    old = {k: v for k, v in self.observed.items() if k not in self.deferred}
+                    new = {k: v for k, v in current.items() if k not in self.deferred}
+                    self.replica.observe(old, new)
+                else:
+                    self.replica.observe(self.observed, current)
+                self.observed = current
         for msg in messages:
             kind = msg["type"]
             if kind == "welcome":
@@ -167,26 +195,35 @@ class Session:
         if not self.replica:
             return
         for key in list(touched):
-            if self.busy(key):
+            if dragging or self.busy(key):
                 self.deferred.setdefault(key, self.observed.get(key))
                 touched.remove(key)
-        if touched:
+        if touched and self.adapter.apply_motion(self.replica.wanted, touched, self.observed):
+            self.observed = self.adapter.motion(self.observed, touched)
+        elif touched:
             self.adapter.apply(self.replica.wanted, touched, self.observed)
             self.adapter.refresh.update(touched)
             for key in touched:
                 if key.startswith(("mesh/", "slots/")):
                     self.adapter.dirty.add(key.partition("/")[2])
             self.observed = self.adapter.capture(self.observed)
-        if not self.link.pending:
-            patch = self.replica.outgoing()
-            if patch:
-                self.link.send(patch)
+        self.publish()
         self.next_capture = now + self.interval
         if full:
             self.next_full = now + 3
 
+    def publish(self):
+        if not self.link.pending:
+            patch = self.replica.outgoing()
+            if patch:
+                self.link.send(patch)
+                self.link.flush()
+
     def busy(self, key):
         kind, _, name = key.partition("/")
+        if kind in {"lattice", "curve", "font", "curve_slots"}:
+            data = (bpy.data.lattices if kind == "lattice" else bpy.data.curves).get(name)
+            return bool(data and data.is_editmode)
         if kind in ("slots", "mesh"):
             data = bpy.data.meshes.get(name)
             if data and (data.is_editmode or any(
@@ -209,6 +246,9 @@ class Session:
         if kind == "anim" and name.startswith("object/") and ("rig/" + name[7:]) in self.deferred:
             return True
         if kind == "object":
+            target = self.adapter.lookup(key, self.observed)
+            if target:
+                return target.mode != "OBJECT"
             for obj in bpy.context.scene.objects:
                 if self.adapter.ids.get(obj.session_uid) == name and obj.mode != "OBJECT":
                     return True
@@ -230,7 +270,12 @@ class Session:
                 self.fingerprint = self.host.fingerprint
             self.link = wire.Channel(self.ip, self.port, self.name, self.token, version,
                                      **({"fingerprint": self.fingerprint} if self.fingerprint else {}))
-        for msg in self.link.poll():
+        messages = self.link.poll()
+        if self.inbox or any(m["type"] in ("welcome", "retry", "patch") for m in messages):
+            self.backlog += self.link.decoded_bytes
+            if self.backlog > 128 * 1024**2:
+                raise ConnectionError("Too many pending changes. Rejoin to refresh.")
+        for msg in messages:
             kind = msg["type"]
             if kind == "error":
                 raise ConnectionError(msg["message"])
@@ -241,9 +286,6 @@ class Session:
                 self.presence[msg["client"]] = (msg["object"], msg["mode"])
             elif kind in ("welcome", "retry", "patch"):
                 self.inbox.append(msg)
-                self.backlog += len(wire.encode(msg))
-                if self.backlog > 128 * 1024**2:
-                    raise ConnectionError("Too many pending changes. Rejoin to refresh.")
             else:
                 raise ValueError("Unknown relay message")
         if self.replica and not self.link.pending:
@@ -251,18 +293,36 @@ class Session:
             current = (obj.name if obj else "", obj.mode if obj else "OBJECT")
             if current != self.last_presence:
                 self.link.send(dict(type="presence", object=current[0], mode=current[1]))
+                self.link.flush()
                 self.last_presence = current
         wm = bpy.context.window_manager
         if wm.is_interface_locked or bpy.app.is_job_running("RENDER"):
             return
-        # Avoid invalidating active strokes, transform operators or node drags.
-        # Other add-ons may keep a passive modal operator running indefinitely.
-        editing = ("SCULPT_OT_", "TRANSFORM_OT_", "MESH_OT_", "OBJECT_OT_", "PAINT_OT_",
-                   "NODE_OT_", "CURVE_OT_", "UV_OT_", "VIEW3D_OT_edit_mesh")
-        if any(op.bl_idname.startswith(editing) for window in wm.windows
-               for op in window.modal_operators):
+        dragging, blocked = self.modal_state(wm)
+        if blocked or (dragging and not self.replica):
             return
-        if self.inbox or (self.replica and now >= self.next_capture):
-            self.process(self.inbox, now)
+        mode = bpy.context.mode
+        finished = self.was_dragging and not dragging
+        if self.inbox or (self.replica and (now >= self.next_capture or finished or mode != self.last_mode)):
+            self.process(self.inbox, now, force=finished or mode != self.last_mode, dragging=dragging)
             self.inbox.clear()
             self.backlog = 0
+            self.last_mode = mode
+        self.was_dragging = dragging
+
+    @staticmethod
+    def modal_state(wm):
+        # Do not write to Blender while a modal tool owns the data. Object
+        # transforms and edit cages can be read safely without committing them.
+        editing = ("SCULPT_OT_", "MESH_OT_", "OBJECT_OT_", "PAINT_OT_",
+                   "NODE_OT_", "CURVE_OT_", "UV_OT_", "VIEW3D_OT_edit_mesh")
+        dragging = False
+        for window in wm.windows:
+            for op in window.modal_operators:
+                if op.bl_idname.startswith(editing):
+                    return False, True
+                if op.bl_idname.startswith("TRANSFORM_OT_"):
+                    dragging = True
+        if dragging and bpy.context.mode not in {"OBJECT", "EDIT_LATTICE"}:
+            return False, True
+        return dragging, False

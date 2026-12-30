@@ -27,7 +27,9 @@ def redraw():
     for window in bpy.context.window_manager.windows:
         for area in window.screen.areas:
             if area.type in {"VIEW_3D", "NODE_EDITOR"}:
-                area.tag_redraw()
+                for region in area.regions:
+                    if region.type == "UI":
+                        region.tag_redraw()
 
 
 @persistent
@@ -42,12 +44,25 @@ def stop(*args):
 def mark_changes(scene, depsgraph):
     if not active:
         return
+    adapter = active.adapter
     for change in depsgraph.updates:
-        block = change.id
+        # Updates reference evaluated objects, whose session UIDs differ from
+        # the source IDs captured from the editable scene.
+        block = change.id.original
         if isinstance(block, bpy.types.Mesh):
-            active.adapter.dirty.add(block.name)
-        elif isinstance(block, bpy.types.Object) and block.type == "MESH" and change.is_updated_geometry:
-            active.adapter.dirty.add(block.data.name)
+            adapter.dirty.add(block.name)
+        elif isinstance(block, bpy.types.Lattice):
+            adapter.moved.add("lattice/" + block.name)
+        elif isinstance(block, bpy.types.Object):
+            if block.type == "MESH" and change.is_updated_geometry:
+                adapter.dirty.add(block.data.name)
+            elif block.type == "LATTICE" and change.is_updated_geometry:
+                adapter.moved.add("lattice/" + block.data.name)
+            adapter.mark_object(block, transform=change.is_updated_transform or block.type == "LATTICE")
+        elif isinstance(block, (bpy.types.Curve, bpy.types.Material, bpy.types.NodeTree,
+                                bpy.types.Collection, bpy.types.Armature, bpy.types.Light,
+                                bpy.types.Camera, bpy.types.Action, bpy.types.World)):
+            adapter.rescan = True
 
 
 def tick():
@@ -55,11 +70,12 @@ def tick():
     if not active:
         return None
     try:
+        active.interval = bpy.context.window_manager.blend_together.interval
         active.tick()
         if time.monotonic() >= redraw_at:
             redraw()
             redraw_at = time.monotonic() + 0.4
-        return 0.035
+        return min(0.016, active.interval / 3)
     except Exception as exc:
         traceback.print_exc()
         failure = str(exc) or type(exc).__name__
@@ -76,8 +92,8 @@ class BT_Settings(PropertyGroup):
     fingerprint: StringProperty(name="TLS fingerprint", maxlen=64, options={"SKIP_SAVE"})
     public_ip: StringProperty(name="Public IPv4", maxlen=15, options={"SKIP_SAVE"})
     share_textures: BoolProperty(name="Share textures", default=True, options={"SKIP_SAVE"})
-    interval: FloatProperty(name="Update interval", subtype="TIME", default=0.2,
-                            min=0.08, max=3, precision=2, options={"SKIP_SAVE"})
+    interval: FloatProperty(name="Update interval", subtype="TIME", default=0.04,
+                            min=0.02, max=3, precision=2, options={"SKIP_SAVE"})
 
 
 class BT_OT_connect(Operator):
@@ -253,6 +269,7 @@ class BT_Panel:
             label = tr("Syncing", "Synchronisation") if syncing else tr("Connected", "Connecté")
             box.label(text=f"{label}  ·  r{room.revision}", icon="TIME" if syncing else "CHECKMARK")
             box.label(text=f"{active.ip}  /  {active.port}")
+            box.prop(cfg, "interval", text=tr("Interval (s)", "Intervalle (s)"))
             if active.fingerprint:
                 box.label(text=tr("Encrypted · TLS", "Chiffré · TLS"), icon="LOCKED")
             obj = context.active_object
@@ -270,7 +287,10 @@ class BT_Panel:
                 else:
                     obj, mode = active.presence.get(uid, ("", ""))
                     people.label(text=f"{name}   {obj}   {mode.title()}", icon="USER")
-            if active.deferred:
+            if active.deferred and active.was_dragging:
+                note(layout.box(), tr("Incoming edits will apply after the transform.",
+                                      "Les modifications arriveront à la fin du geste."))
+            elif active.deferred:
                 note(layout.box(), tr("Pending changes. Return to Object Mode.",
                                       "Changements en attente. Revenez en mode Objet."))
             if room.conflicts:

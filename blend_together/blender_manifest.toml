@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "blend_together"
-version = "0.2.0"
+version = "0.3.0"
 name = "BlendTogether"
 tagline = "Edit objects, shader graphs and sculpted surfaces with your team"
 maintainer = "Wast1d"

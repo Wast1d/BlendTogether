@@ -101,10 +101,11 @@ def merge_positions(base, local, remote):
     return _pack(np.where(changed[:, None], c, b)), bool(overlap.any())
 
 
-def _owners(mesh):
+def _owners(mesh, owner_index=None):
     if mesh.is_editmode or mesh.library or not mesh.is_editable or mesh.shape_keys:
         raise ValueError("Mesh requires editable base geometry outside Edit Mode")
-    owners = [ob for ob in bpy.data.objects if ob.type == "MESH" and ob.data == mesh]
+    owners = (owner_index.get(mesh.session_uid, ()) if owner_index is not None else
+              [ob for ob in bpy.data.objects if ob.type == "MESH" and ob.data == mesh])
     for ob in owners:
         if ob.use_dynamic_topology_sculpting:
             raise ValueError("Publish Dyntopo or leave Sculpt Mode to send the new topology")
@@ -175,9 +176,9 @@ def _attr_layout(counts, domain, kind):
     return prop, dtype, count, count * np.dtype(dtype).itemsize
 
 
-def capture(mesh, previous=None):
+def capture(mesh, previous=None, owner_index=None):
     """Return a JSON-safe, flat snapshot. Compression cache is content-addressed."""
-    _owners(mesh)
+    _owners(mesh, owner_index)
     result = {"topology": _topology(mesh)}
     counts = result["topology"]["counts"]
     positions = np.empty(3 * counts[0], "<f4")
