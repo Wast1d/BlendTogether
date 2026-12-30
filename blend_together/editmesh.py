@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Exchange small base meshes in Edit Mode between operators on the main thread.
 
-Never flush the editor into the original mesh. BMesh.copy can refresh transient
-element indices, so the caller must defer while a modal operator is running.
+Never flush the editor into the original mesh. BMesh.to_mesh can refresh
+transient element indices, so defer while a modal operator is running.
 """
 
 import bmesh
@@ -18,20 +18,30 @@ _MAX_LOOPS = 200_000
 _MAX_LAYER_BYTES = 16 * 1024**2
 
 
-def _check(data, bm):
+def _check(data, bm, observed=None):
     verts, edges, faces = len(bm.verts), len(bm.edges), len(bm.faces)
     if verts > _MAX_VERTS or edges > _MAX_EDGES or faces > _MAX_FACES:
         raise ValueError("Large mesh edits are shared after leaving Edit Mode")
     if (data.has_custom_normals or bm.verts.layers.deform or bm.verts.layers.skin
             or bm.verts.layers.shape or len(data.attributes) > 64):
         raise ValueError("Unsupported custom data on edit mesh")
-    for ob in bpy.data.objects:
+    active = bpy.context.edit_object
+    owners = (active,) if data.users == 1 and active and active.data == data else bpy.data.objects
+    for ob in owners:
         if ob.type == "MESH" and ob.data == data and (
                 ob.vertex_groups or any(m.type == "MULTIRES" for m in ob.modifiers)):
             raise ValueError("Vertex groups or Multires require leaving Edit Mode")
 
-    # A non-manifold mesh can have arbitrarily many loops per edge.
-    loops = sum(len(f.verts) for f in bm.faces)
+    # Count the corners once per live capture. Eligibility and a sparse commit
+    # run in that same timer callback with the freshly captured local counts.
+    if observed is not None:
+        counts = observed["topology"]["counts"]
+        if counts[:3] != [verts, edges, faces]:
+            raise ValueError("Stale edit mesh dimensions")
+        loops = counts[3]
+    else:
+        # A non-manifold cage can have arbitrarily many loops per edge.
+        loops = sum(len(f.verts) for f in bm.faces)
     if loops > _MAX_LOOPS:
         raise ValueError("Large mesh edits are shared after leaving Edit Mode")
     counts = [verts, edges, faces, loops]
@@ -62,22 +72,16 @@ def _editor(data):
     return bmesh.from_edit_mesh(data)
 
 
-def _copy(bm, target):
-    temporary = bm.copy()
-    try:
-        temporary.to_mesh(target)
-    finally:
-        temporary.free()
-
-
 def capture(data, previous=None):
     """Read an edit mesh without changing selection, mode or the base data."""
     bm = _editor(data)
     _check(data, bm)
     scratch = bpy.data.meshes.new(".BlendTogether-edit")
     try:
-        _copy(bm, scratch)
-        return mesh.capture(scratch, previous)
+        # Export directly to a separate, unowned mesh. Do not construct a
+        # second complete BMesh or search the scene for owners of this ID.
+        bm.to_mesh(scratch)
+        return mesh.capture(scratch, previous, owner_index={})
     finally:
         bpy.data.meshes.remove(scratch)
 
@@ -107,7 +111,7 @@ def can_apply(data, state, previous):
     """Check eligibility only. apply validates the payload before writing."""
     try:
         bm = _editor(data)
-        _check(data, bm)
+        _check(data, bm, previous)
         _limits(state)
         return bool(previous and not previous.get("shape_layout"))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, RuntimeError):
@@ -246,14 +250,31 @@ def _local_layers(source, target, mapping):
         target.uv_layers.active = target.uv_layers[source.uv_layers.active.name]
 
 
+def _equivalent(rebuilt, state, counts):
+    # BMesh omits an all-default seam, sharp or material layer on export.
+    # Accept that normalization only after checking every value.
+    if rebuilt == state:
+        return True
+    if not rebuilt.keys() < state.keys() or any(state[k] != v for k, v in rebuilt.items()):
+        return False
+    for k in state.keys() - rebuilt.keys():
+        if not k.startswith("a:") or k[2:] not in _FLAGS:
+            return False
+        domain, kind, packed = state[k]
+        _, dtype, count, size = mesh._attr_layout(counts, domain, kind)
+        if np.frombuffer(mesh._unpack(packed, size), dtype).any():
+            return False
+    return True
+
+
 def _replace(data, bm, state, previous):
     # Rehearse a structural change on disposable Blender data before invalidating
     # a single live element. Keep a complete local restore point until commit.
     source = bpy.data.meshes.new(".BlendTogether-local")
     target = bpy.data.meshes.new(".BlendTogether-remote")
     try:
-        _copy(bm, source)
-        if mesh.capture(source) != previous:
+        bm.to_mesh(source)
+        if mesh.capture(source, owner_index={}) != previous:
             raise ValueError("Stale edit mesh snapshot")
         mesh.apply(target, state)
         same = previous["topology"] == state["topology"]
@@ -264,7 +285,7 @@ def _replace(data, bm, state, previous):
         try:
             trial.from_mesh(target)
             trial.to_mesh(check)
-            if mesh.capture(check) != state:
+            if not _equivalent(mesh.capture(check, owner_index={}), state, mesh._counts(check)):
                 raise ValueError("Edit mesh would lose data during conversion")
         finally:
             trial.free()
@@ -306,17 +327,16 @@ def _replace(data, bm, state, previous):
 def apply(data, state, previous):
     """Apply a merged snapshot between tools without ever switching modes."""
     bm = _editor(data)
-    _check(data, bm)
     counts = _limits(state)
     if not previous or previous.get("shape_layout"):
         raise ValueError("Missing or unsupported edit mesh snapshot")
+    structural = state["topology"] != previous["topology"] or _layout(state) != _layout(previous)
+    _check(data, bm, None if structural else previous)
     if state == previous:
         return
-    if state["topology"] != previous["topology"] or _layout(state) != _layout(previous):
+    if structural:
         _replace(data, bm, state, previous)
         return
-    if counts[:3] != [len(bm.verts), len(bm.edges), len(bm.faces)]:
-        raise ValueError("Stale edit mesh dimensions")
     positions = _positions(bm, state, previous)
     attrs = _attributes(bm, state, previous, counts)
     _write_attributes(attrs)

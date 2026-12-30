@@ -118,6 +118,33 @@ def receive():
     print("Edit mesh position, UV, color, flags, extrude, delete and local selection passed")
 
 
+def defaults_and_stale():
+    import numpy as np
+    data = bpy.context.object.data
+    bpy.ops.object.mode_set(mode="EDIT")
+    bm = bmesh.from_edit_mesh(data)
+    initial = editmesh.capture(data)
+    layer = "a:.uv_seam" if bpy.app.version < (4, 3, 0) else "a:uv_seam"
+    absent = np.zeros(len(bm.edges), "?")
+    incoming = {**initial, layer: ["EDGE", "BOOLEAN", mesh._pack(absent)]}
+    editmesh.apply(data, incoming, initial)
+    assert editmesh.capture(data) in (initial, incoming)
+    bm.verts.ensure_lookup_table()
+    before = editmesh.capture(data)
+    coords = np.array([v.co[:] for v in bm.verts], "<f4")
+    coords[:, 0] += 5
+    bm.verts[-1].co.x += 8
+    local = editmesh.capture(data)
+    try:
+        editmesh.apply(data, {**before, "p:0": mesh._pack(coords)}, before)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Overwrote unobserved simultaneous edits")
+    assert editmesh.capture(data) == local
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+
 def run():
     ob = bpy.context.object
     data = ob.data
@@ -216,3 +243,5 @@ def run():
 run()
 bpy.ops.wm.read_factory_settings(use_empty=False)
 receive()
+bpy.ops.wm.read_factory_settings(use_empty=False)
+defaults_and_stale()
