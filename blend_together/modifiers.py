@@ -3,12 +3,14 @@
 
 Only Blender's built-in fields below can be assigned. Object references resolve
 within the active scene, after object creation. Existing Geometry Nodes groups
-keep their local graph, file paths and bake settings.
+use a separate graph topic. File paths and bake settings stay local.
 """
 
 import math
 
 import bpy
+
+from . import nodegroups
 
 _FLAGS = "show_render show_in_editmode show_on_cage show_viewport"
 _WEIGHTS = "vertex_group invert_vertex_group"
@@ -125,21 +127,29 @@ def _shared(m):
             and getattr(m, "falloff_type", None) != "CURVE")
 
 
-def _sockets(m):
+_GN_FLAGS = ("show_viewport", "show_render", "show_in_editmode")
+
+
+def _sockets(m, shared=False):
     # Socket identifiers are taken exclusively from the local group interface.
     properties = getattr(m, "properties", None)
     for socket in m.node_group.interface.items_tree:
         if (socket.item_type != "SOCKET" or socket.in_out != "INPUT"
-                or socket.socket_type not in _SOCKETS):
+                or (socket.socket_type not in _SOCKETS and not
+                    (shared and socket.socket_type in nodegroups._REFS))):
             continue
         key = socket.identifier
         if properties is not None and hasattr(properties, "inputs"):
             # Blender 5.x exposes a typed interface instead of modifier ID properties.
             entry = getattr(properties.inputs, key, None)
             if getattr(entry, "type", None) == "VALUE" and hasattr(entry, "value"):
-                yield key, entry, _plain(entry.value)
+                yield socket, entry, _plain(entry.value)
         elif key in m and not m.get(key + "_use_attribute", False):
-            yield key, None, _plain(m[key])
+            yield socket, None, _plain(m[key])
+
+
+def _input_key(socket, shared):
+    return "@" + str(socket.index) if shared else socket.identifier
 
 
 def capture_modifiers(obj):
@@ -152,7 +162,10 @@ def capture_modifiers(obj):
             item["props"] = {k: _plain(getattr(m, k)) for k in MODIFIERS[m.type]}
         elif m.type == "NODES" and m.node_group:
             item["group"] = m.node_group.name
-            item["inputs"] = {k: v for k, _, v in _sockets(m)}
+            shared = nodegroups.can_bind(m.node_group)
+            if shared:
+                item["node_flags"] = {key: getattr(m, key) for key in _GN_FLAGS}
+            item["inputs"] = {_input_key(s, shared): v for s, _, v in _sockets(m, shared)}
         stack.append(item)
     return stack
 
@@ -222,18 +235,26 @@ def _validated(obj, kind, key, value, prop):
     return value
 
 
-def _node_plan(m, item):
+def _node_plan(m, item, shared=False):
     if not m.node_group or m.node_group.name != item.get("group"):
         return []
     inputs = item.get("inputs", {})
     if not isinstance(inputs, dict):
         raise ValueError("Invalid group input table")
     changes = []
-    for key, entry, old in _sockets(m):
+    for socket, entry, old in _sockets(m, shared):
+        key = _input_key(socket, shared)
         if key not in inputs or inputs[key] == old:
             continue
         new = inputs[key]
-        if isinstance(old, list):
+        if socket.socket_type in nodegroups._REFS:
+            if new is not None:
+                if not isinstance(new, str) or not new or "\0" in new:
+                    raise ValueError("Invalid group input reference")
+                new = getattr(bpy.data, nodegroups._REFS[socket.socket_type]).get(new)
+                if new is None or new == m.id_data:
+                    raise ValueError("Missing or circular group input")
+        elif isinstance(old, list):
             if not isinstance(new, list) or len(new) != len(old):
                 raise ValueError("Invalid group input dimensions")
             for number in new:
@@ -244,7 +265,7 @@ def _node_plan(m, item):
             _numeric(new, key)
             if type(new) is int and not -(2 ** 31) <= new < 2 ** 31:
                 raise ValueError("Invalid group input integer")
-        changes.append((key, entry, new))
+        changes.append((socket.identifier, entry, new))
     return changes
 
 
@@ -257,6 +278,7 @@ def apply_modifiers(obj, stack):
     wanted = {}
     local = {m.name: m for m in obj.modifiers}
     nodes = []
+    bind = {}
     seen = set()
     for spec in stack:
         if not isinstance(spec, dict):
@@ -270,7 +292,22 @@ def apply_modifiers(obj, stack):
         if "props" not in spec:
             if current and current.type != kind:
                 raise ValueError(f"Local modifier name collision: {name}")
-            if current:
+            if kind == "NODES" and "node_flags" in spec:
+                flags = spec["node_flags"]
+                if (not isinstance(flags, dict) or set(flags) != set(_GN_FLAGS)
+                        or not all(type(v) is bool for v in flags.values())
+                        or not isinstance(spec.get("group"), str)):
+                    raise ValueError("Invalid Geometry Nodes settings")
+                group = bpy.data.node_groups.get(spec["group"])
+                if not nodegroups.can_bind(group):
+                    raise ValueError("Missing or unsupported Geometry Nodes group")
+                if current and current.node_group and not nodegroups.can_bind(current.node_group):
+                    raise ValueError("Local-only Geometry Nodes modifier")
+                if current and current.node_group == group:
+                    nodes.extend((current, *change) for change in _node_plan(current, spec, True))
+                bind[name] = (group, spec)
+                wanted[name] = (kind, flags)
+            elif current:
                 if kind == "NODES":
                     nodes.extend((current, *change) for change in _node_plan(current, spec))
                 wanted[name] = (kind, None)
@@ -288,7 +325,8 @@ def apply_modifiers(obj, stack):
         wanted[name] = (kind, params)
 
     for name, m in local.items():
-        if _shared(m) and (name not in wanted or m.type != wanted[name][0]):
+        if ((_shared(m) or (m.type == "NODES" and nodegroups.can_bind(m.node_group)))
+                and (name not in wanted or m.type != wanted[name][0])):
             obj.modifiers.remove(m)
     order = list(wanted)
     for index, m in enumerate(obj.modifiers):
@@ -296,6 +334,19 @@ def apply_modifiers(obj, stack):
             order.insert(index, m.name)
     for name, (kind, params) in wanted.items():
         m = obj.modifiers.get(name) or obj.modifiers.new(name, kind)
+        if name in bind:
+            group, spec = bind[name]
+            if m.node_group != group:
+                old_group = m.node_group
+                m.node_group = group
+                try:
+                    nodes.extend((m, *change) for change in _node_plan(m, spec, True))
+                except (TypeError, ValueError, RuntimeError):
+                    if name in local:
+                        m.node_group = old_group
+                    else:
+                        obj.modifiers.remove(m)
+                    raise
         if params is not None:
             for k, value in params.items():
                 if _plain(getattr(m, k)) != _plain(value):

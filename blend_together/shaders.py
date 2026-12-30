@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Incremental, data-only Shader Editor synchronization.
+"""Incremental, data-only shader and geometry graph synchronization.
 
 Nodes are addressed by name, sockets by identifier, and edges by destination.
 A rename is a deletion + creation. A color ramp or curve is one editing unit.
-Image, object and shader group references require matching local data blocks.
-Interfaces, custom nodes, scripts, drivers and animation are not transported.
+Interfaces and dependencies are handled separately by nodegroups.py.
+Custom nodes, scripts and drivers are never transported.
 No operators or file loads are used. Call on Blender's main thread only.
 """
 
@@ -33,6 +33,88 @@ _TYPES.update("ShaderNode" + suffix for suffix in """
     VectorTransform VertexColor VolumeAbsorption VolumeCoefficients VolumeInfo
     VolumePrincipled VolumeScatter Wavelength Wireframe
 """.split())
+
+# A data-only Geometry Nodes subset. Exclude custom nodes, importers, file
+# paths, scripts, zones, bakes and nodes with dynamic item collections.
+_GEOMETRY = {"NodeFrame", "NodeReroute", "NodeGroupInput", "NodeGroupOutput"}
+_GEOMETRY.update("GeometryNode" + suffix for suffix in """
+    AccumulateField AttributeDomainSize AttributeStatistic BlurAttribute BoundBox
+    CollectionInfo ConvexHull CornersOfEdge CornersOfFace CornersOfVertex
+    CurveArc CurveEndpointSelection CurveHandleTypeSelection CurveLength
+    CurveOfPoint CurvePrimitiveBezierSegment CurvePrimitiveCircle CurvePrimitiveLine
+    CurvePrimitiveQuadrilateral CurveQuadraticBezier CurveSetHandles CurveSpiral
+    CurveSplineType CurveStar CurveToMesh CurveToPoints DeleteGeometry
+    DistributePointsOnFaces DualMesh DuplicateElements EdgePathsToCurves
+    EdgePathsToSelection EdgesOfCorner EdgesOfVertex EdgesToFaceGroups ExtrudeMesh
+    FaceOfCorner FieldAtIndex FieldOnDomain FillCurve FilletCurve FlipFaces
+    GeometryToInstance Group ImageInfo ImageTexture IndexOfNearest InputActiveCamera
+    InputCollection InputCurveHandlePositions InputCurveTilt InputEdgeSmooth
+    InputID InputImage InputIndex InputInstanceRotation InputInstanceScale
+    InputMaterial InputMaterialIndex InputMeshEdgeAngle InputMeshEdgeNeighbors
+    InputMeshEdgeVertices InputMeshFaceArea InputMeshFaceIsPlanar InputMeshFaceNeighbors
+    InputMeshIsland InputMeshVertexNeighbors InputNamedAttribute InputNormal
+    InputObject InputPosition InputRadius InputSceneTime InputShadeSmooth
+    InputShortestEdgePaths InputSplineCyclic InputSplineResolution InputTangent
+    InstanceOnPoints InstancesToPoints IsViewport JoinGeometry MaterialSelection
+    MergeByDistance MeshBoolean MeshCircle MeshCone MeshCube MeshCylinder
+    MeshFaceSetBoundaries MeshGrid MeshIcoSphere MeshLine MeshToCurve MeshToPoints
+    MeshUVSphere ObjectInfo OffsetCornerInFace OffsetPointInCurve Points PointsOfCurve
+    PointsToCurves PointsToVertices Proximity Raycast RealizeInstances RemoveAttribute
+    RenameAttribute ReplaceMaterial ResampleCurve ReverseCurve RotateInstances
+    SampleCurve SampleIndex SampleNearest SampleNearestSurface SampleUVSurface
+    ScaleElements ScaleInstances SelfObject SeparateComponents SeparateGeometry
+    SetCurveHandlePositions SetCurveNormal SetCurveRadius SetCurveTilt SetID
+    SetMaterial SetMaterialIndex SetPointRadius SetPosition SetShadeSmooth
+    SetSplineCyclic SetSplineResolution SortElements SplineLength SplineParameter
+    SplitEdges SplitToInstances StoreNamedAttribute SubdivideCurve SubdivideMesh
+    SubdivisionSurface Switch Transform TranslateInstances Triangulate TrimCurve
+    UVPackIslands UVUnwrap VertexOfCorner
+""".split())
+_GEOMETRY.update("FunctionNode" + suffix for suffix in """
+    AlignEulerToVector AlignRotationToVector AxisAngleToRotation BooleanMath
+    CombineMatrix CombineTransform Compare EulerToRotation FloatToInt InputBool
+    InputColor InputInt InputRotation InputVector IntegerMath InvertMatrix
+    InvertRotation MatrixMultiply ProjectPoint QuaternionToRotation RandomValue
+    RotateEuler RotateRotation RotateVector RotationToAxisAngle RotationToEuler
+    RotationToQuaternion SeparateMatrix SeparateTransform TransformDirection
+    TransformPoint TransposeMatrix
+""".split())
+_GEOMETRY.update("ShaderNode" + suffix for suffix in """
+    Blackbody Clamp CombineXYZ FloatCurve MapRange
+    Math Mix MixRGB RGBCurve SeparateXYZ TexBrick TexChecker
+    TexGabor TexGradient TexMagic TexNoise TexVoronoi TexWave TexWhiteNoise ValToRGB
+    Value VectorCurve VectorMath VectorRotate
+""".split())
+_GROUP_NODES = {"ShaderNodeGroup", "GeometryNodeGroup", "NodeGroupInput", "NodeGroupOutput"}
+_SOCKET_REFS = {"MATERIAL": "materials", "OBJECT": "objects", "COLLECTION": "collections",
+                "IMAGE": "images"}
+
+
+def _sid(socket):
+    # Blender assigns different Socket_N IDs to the same interface when it
+    # was built in a different order. Group sockets use directional positions.
+    if socket.node.bl_idname in _GROUP_NODES and socket.bl_idname != "NodeSocketVirtual":
+        slots = socket.node.outputs if socket.is_output else socket.node.inputs
+        return "@" + str(next(i for i, item in enumerate(slots) if item == socket))
+    return socket.identifier
+
+
+def _default(socket):
+    value = socket.default_value
+    if socket.type in _SOCKET_REFS:
+        return value.name if value else ""
+    return _value(value)
+
+
+def _set_default(socket, value):
+    if socket.type in _SOCKET_REFS:
+        if isinstance(value, str) and "\x00" not in value:
+            ref = getattr(bpy.data, _SOCKET_REFS[socket.type]).get(value) if value else None
+            if (ref or not value) and socket.default_value != ref:
+                socket.default_value = ref
+    elif socket.type in _DEFAULTS:
+        _set(socket, "default_value", value)
+
 
 _MATERIAL = """
     diffuse_color metallic roughness specular_intensity specular_color
@@ -65,9 +147,15 @@ _PROPS = """
     altitude air_density dust_density ozone_density voronoi_dimensions distance
     feature wave_type bands_direction rings_direction wave_profile use_tips
     rotation_type convert_from convert_to layer_name phase use_pixel_size
+    input_type domain transform_space solver fill_type count_mode spline_type
+    handle_type mapping mapping_mode mapping_type boundary_smooth uv_smooth pivot_axis
+    target_element interpolation_type rounding_mode rotation_space transform_mode
+    quad_method ngon_method component_type data_type_target domain_size
+    boolean integer vector vector_dimensions geometries_mode node_axis rotation
 """.split()
-_REFS = {"image": "images", "object": "objects", "node_tree": "node_groups"}
-_DEFAULTS = {"VALUE", "RGBA", "VECTOR", "INT", "BOOLEAN", "ROTATION"}
+_REFS = {"image": "images", "object": "objects", "node_tree": "node_groups",
+         "material": "materials", "collection": "collections"}
+_DEFAULTS = {"VALUE", "RGBA", "VECTOR", "INT", "BOOLEAN", "ROTATION", "STRING", "MENU"}
 _IMAGE_USER = ("use_auto_refresh", "use_cyclic", "frame_duration", "frame_offset", "frame_start", "tile")
 _CURVE = "tone extend use_clip clip_min_x clip_min_y clip_max_x clip_max_y black_level white_level".split()
 _RAMP = ("color_mode", "hue_interpolation", "interpolation")
@@ -77,7 +165,9 @@ _NODE_PROPS = {}
 def _properties(node):
     kind = node.bl_idname
     if kind not in _NODE_PROPS:
-        props = tuple(k for k in _PROPS if k in node.bl_rna.properties)
+        props = tuple(k for k in dict.fromkeys(_PROPS) if k in node.bl_rna.properties
+                      and not node.bl_rna.properties[k].is_readonly
+                      and node.bl_rna.properties[k].type not in ("POINTER", "COLLECTION"))
         _NODE_PROPS[kind] = props + ("height",) if kind == "NodeFrame" else props
     return _NODE_PROPS[kind]
 
@@ -133,10 +223,11 @@ def _valid_points(points):
 
 
 def capture_tree(tree):
-    """Return a flat, JSON-compatible state for a shader node tree."""
-    state = {"shader_tree": 1}
+    """Return a flat, JSON-compatible state for a node tree."""
+    allowed = _GEOMETRY if tree.type == "GEOMETRY" else _TYPES
+    state = {"geometry_tree" if tree.type == "GEOMETRY" else "shader_tree": 1}
     for node in tree.nodes:
-        if node.bl_idname not in _TYPES:
+        if node.bl_idname not in allowed:
             continue
         state["node/" + node.name] = node.bl_idname
         prefix = _prefix(node.name)
@@ -144,7 +235,7 @@ def capture_tree(tree):
         for attr in _properties(node):
             state[prefix + attr] = _value(getattr(node, attr))
         for attr in _REFS:
-            if attr in node.bl_rna.properties:
+            if attr in node.bl_rna.properties and node.bl_rna.properties[attr].type == "POINTER":
                 ref = getattr(node, attr)
                 state[prefix + attr] = ref.name if ref else ""
         if hasattr(node, "image_user"):
@@ -153,21 +244,29 @@ def capture_tree(tree):
         if node.bl_idname != "NodeReroute":
             for key, sockets in (("i/", node.inputs), ("o/", node.outputs)):
                 for socket in sockets:
-                    if socket.type in _DEFAULTS and hasattr(socket, "default_value"):
-                        state[prefix + key + socket.identifier] = _value(socket.default_value)
+                    if ((socket.type in _DEFAULTS or socket.type in _SOCKET_REFS)
+                            and hasattr(socket, "default_value")):
+                        state[prefix + key + _sid(socket)] = _default(socket)
         if hasattr(node, "color_ramp"):
             for attr in _RAMP:
                 state[prefix + attr] = getattr(node.color_ramp, attr)
             state[prefix + "ramp"] = _ramp(node.color_ramp)
-        if hasattr(node, "mapping"):
+        if isinstance(getattr(node, "mapping", None), bpy.types.CurveMapping):
             for attr in _CURVE:
                 state[prefix + attr] = _value(getattr(node.mapping, attr))
             state[prefix + "curves"] = _curves(node.mapping)
 
+    multi = {}
     for link in tree.links:
-        if link.from_node.bl_idname in _TYPES and link.to_node.bl_idname in _TYPES:
-            key = _prefix(link.to_node.name) + "link/" + link.to_socket.identifier
-            state[key] = [link.from_node.name, link.from_socket.identifier, link.is_muted]
+        if link.from_node.bl_idname in allowed and link.to_node.bl_idname in allowed:
+            key = _prefix(link.to_node.name) + "link/" + _sid(link.to_socket)
+            spec = [link.from_node.name, _sid(link.from_socket), link.is_muted]
+            if link.to_socket.is_multi_input:
+                multi.setdefault(key, []).append((link.multi_input_sort_id, spec))
+            else:
+                state[key] = spec
+    for key, entries in multi.items():
+        state[key] = [spec for _, spec in sorted(entries)]
     return state
 
 
@@ -206,7 +305,7 @@ def _apply_special(node, state, prefix):
             for element, (_, color) in zip(ramp.elements, stops):
                 element.color = color
 
-    if hasattr(node, "mapping"):
+    if isinstance(getattr(node, "mapping", None), bpy.types.CurveMapping):
         mapping = node.mapping
         for attr in _CURVE:
             if prefix + attr in state:
@@ -246,13 +345,14 @@ def _apply_node(node, nodes, state):
     # either defaults or links, and reject recursive group references.
     for attr, collection in _REFS.items():
         key = prefix + attr
-        if not isinstance(state.get(key), str) or attr not in node.bl_rna.properties:
+        prop = node.bl_rna.properties.get(attr)
+        if not isinstance(state.get(key), str) or not prop or prop.type != "POINTER" or prop.is_readonly:
             continue
         ref = getattr(bpy.data, collection).get(state[key])
         if state[key] and not ref:
             continue
         if attr == "node_tree" and ref:
-            if ref.type != "SHADER" or ref == node.id_data or ref.contains_tree(node.id_data):
+            if ref.type != node.id_data.type or ref == node.id_data or ref.contains_tree(node.id_data):
                 continue
         if getattr(node, attr) != ref:
             setattr(node, attr, ref)
@@ -266,9 +366,9 @@ def _apply_node(node, nodes, state):
     if node.bl_idname != "NodeReroute":
         for key, sockets in (("i/", node.inputs), ("o/", node.outputs)):
             for socket in sockets:
-                field = prefix + key + socket.identifier
-                if field in state and socket.type in _DEFAULTS and hasattr(socket, "default_value"):
-                    _set(socket, "default_value", state[field])
+                field = prefix + key + _sid(socket)
+                if field in state and hasattr(socket, "default_value"):
+                    _set_default(socket, state[field])
     _apply_special(node, state, prefix)
 
 
@@ -276,15 +376,19 @@ def _apply_links(tree, nodes, state):
     existing = {}
     for link in tree.links:
         if link.from_node.name in nodes and link.to_node.name in nodes:
-            existing[(link.to_node.name, link.to_socket.identifier)] = link
+            existing[(link.to_node.name, _sid(link.to_socket))] = link
 
     for name, node in nodes.items():
         prefix = _prefix(name) + "link/"
         for socket in node.inputs:
             if socket.bl_idname == "NodeSocketVirtual":
                 continue  # Linking a virtual socket alters the group interface.
-            link = existing.get((name, socket.identifier))
-            spec = state.get(prefix + socket.identifier)
+            sid = _sid(socket)
+            link = existing.get((name, sid))
+            spec = state.get(prefix + sid)
+            if socket.is_multi_input:
+                _apply_multi(tree, nodes, socket, spec or [])
+                continue
             if not spec:
                 if link:
                     tree.links.remove(link)
@@ -294,7 +398,7 @@ def _apply_links(tree, nodes, state):
             src, identifier, muted = spec
             if not isinstance(src, str) or src not in nodes or src == name or not isinstance(muted, bool):
                 continue
-            out = next((s for s in nodes[src].outputs if s.identifier == identifier), None)
+            out = next((s for s in nodes[src].outputs if _sid(s) == identifier), None)
             if not out or out.bl_idname == "NodeSocketVirtual":
                 continue
             if not link or link.from_socket != out:
@@ -303,21 +407,52 @@ def _apply_links(tree, nodes, state):
                 link.is_muted = muted
 
 
+def _apply_multi(tree, nodes, socket, entries):
+    # Blender adds multi-input links in increasing sort order. A scene can
+    # depend on this order, e.g. Join Geometry before an Index field.
+    current = sorted(socket.links, key=lambda link: link.multi_input_sort_id)
+    if [[l.from_node.name, _sid(l.from_socket), l.is_muted] for l in current] == entries:
+        return
+    if not isinstance(entries, list) or len(entries) > 1024:
+        raise ValueError("Invalid multi-input links")
+    wanted = []
+    for spec in entries:
+        if not isinstance(spec, list) or len(spec) != 3:
+            raise ValueError("Invalid graph connection")
+        src, sid, muted = spec
+        if not isinstance(src, str) or src not in nodes or type(muted) is not bool:
+            raise ValueError("Invalid graph connection")
+        source = next((s for s in nodes[src].outputs if _sid(s) == sid), None)
+        if not source or source.bl_idname == "NodeSocketVirtual":
+            raise ValueError("Missing source socket")
+        wanted.append((source, muted))
+    for link in current:
+        tree.links.remove(link)
+    for source, muted in wanted:
+        tree.links.new(source, socket).is_muted = muted
+
+
 def apply_tree(tree, state):
     """Apply a complete merged state without rebuilding unchanged nodes."""
-    if state.get("shader_tree") != 1 or tree.type != "SHADER" or not tree.is_editable:
+    if tree.type == "GEOMETRY" and state.get("geometry_tree") == 1:
+        allowed = _GEOMETRY
+    elif tree.type == "SHADER" and state.get("shader_tree") == 1:
+        allowed = _TYPES
+    else:
+        return
+    if not tree.is_editable:
         return
     wanted = {k[5:]: v for k, v in state.items() if k.startswith("node/")}
     limit = bpy.types.Node.bl_rna.properties["name"].length_max
     for node in list(tree.nodes):
         kind = wanted.get(node.name)
-        if node.name in wanted and (not isinstance(kind, str) or kind not in _TYPES):
+        if node.name in wanted and (not isinstance(kind, str) or kind not in allowed):
             continue
-        if node.bl_idname in _TYPES and kind != node.bl_idname:
+        if node.bl_idname in allowed and kind != node.bl_idname:
             tree.nodes.remove(node)
     nodes = {}
     for name, kind in wanted.items():
-        if not isinstance(kind, str) or kind not in _TYPES or not name or "\x00" in name:
+        if not isinstance(kind, str) or kind not in allowed or not name or "\x00" in name:
             continue
         if limit and len(name.encode("utf-8")) >= limit:
             continue
