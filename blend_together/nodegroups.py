@@ -14,7 +14,7 @@ _REFS = {"NodeSocketObject": "objects", "NodeSocketImage": "images",
          "NodeSocketMaterial": "materials", "NodeSocketCollection": "collections"}
 _SOCKETS = _SCALARS | _VECTORS.keys() | _REFS.keys() | {"NodeSocketGeometry", "NodeSocketShader"}
 _FLAGS = ("hide_value", "hide_in_modifier", "force_non_field")
-_OPTIONS = ("description", "subtype", "min_value", "max_value", *_FLAGS, "default_value")
+_OPTIONS = ("description", "subtype", "min_value", "max_value", *_FLAGS, "default_input", "default_value")
 _ERRORS = (ValueError, KeyError, TypeError, RuntimeError, OverflowError, AttributeError, IndexError)
 
 # Bound direct generator settings; connected fields are evaluated by Blender.
@@ -56,8 +56,16 @@ def can_bind(group):
     """Only create or remove modifiers for ordinary, supported node trees."""
     if not group or group.type != "GEOMETRY":
         return False
+    seen, pending = set(), [group]
     try:
-        _check(group)
+        while pending:
+            tree = pending.pop()
+            if tree.name in seen:
+                continue
+            seen.add(tree.name)
+            _check(tree)
+            pending.extend(n.node_tree for n in tree.nodes
+                           if n.bl_idname == "GeometryNodeGroup" and n.node_tree)
     except ValueError:
         return False
     return any(s.in_out == "OUTPUT" and s.socket_type == "NodeSocketGeometry"
@@ -89,6 +97,18 @@ def collect(obj, groups, materials):
     for modifier in obj.modifiers:
         if modifier.type == "NODES" and modifier.node_group:
             visit(modifier.node_group)
+            # Material inputs overridden on a modifier may never appear on
+            # the group's sockets or in the base object's material slots.
+            props = getattr(modifier, "properties", None)
+            for socket in modifier.node_group.interface.items_tree:
+                if (socket.item_type != "SOCKET" or socket.in_out != "INPUT" or
+                        socket.socket_type != "NodeSocketMaterial"):
+                    continue
+                if props is not None and hasattr(props, "inputs"):
+                    entry = getattr(props.inputs, socket.identifier, None)
+                    material(getattr(entry, "value", None))
+                else:
+                    material(modifier.get(socket.identifier))
 
 
 def _layout(group):
@@ -125,7 +145,7 @@ def _number(x):
 def _valid_option(kind, attr, val):
     if attr in _FLAGS:
         return type(val) is bool
-    if attr in ("description", "subtype"):
+    if attr in ("description", "subtype", "default_input"):
         return _text(val, 4096)
     if attr in ("min_value", "max_value"):
         return _number(val)
@@ -149,7 +169,12 @@ def _validate(state):
     tag = "geometry_tree" if family == "GeometryNodeTree" else "shader_tree"
     if state.get(tag) != 1:
         raise ValueError("Incompatible graph")
+    inputs_started = False
     for name, direction, kind, opts in sockets:
+        # Blender enforces outputs before inputs for unpanelled interfaces.
+        if direction == "OUTPUT" and inputs_started:
+            raise ValueError("Invalid group socket order")
+        inputs_started |= direction == "INPUT"
         if (not _text(name) or direction not in ("INPUT", "OUTPUT") or kind not in _SOCKETS
                 or (family == "GeometryNodeTree" and kind == "NodeSocketShader")
                 or (family == "ShaderNodeTree" and kind in _REFS.keys() | {"NodeSocketGeometry"})
@@ -158,18 +183,19 @@ def _validate(state):
             raise ValueError("Invalid group socket")
     refs = set()
     count = 0
+    limit = (bpy.types.Node.bl_rna.properties["name"].length_max or 64) - 1
     for field, kind in state.items():
         if not field.startswith("node/"):
             continue
         name = field[5:]
         count += 1
-        if (count > 1024 or not name or not _text(name) or kind not in _TREES[family]
+        if (count > 1024 or not name or not _text(name, limit) or kind not in _TREES[family]
                 or not hasattr(bpy.types, kind)):
             raise ValueError("Unsupported group node")
         prefix = shaders._prefix(name)
-        for socket, limit in _LIMITS.get(kind, {}).items():
+        for socket, maximum in _LIMITS.get(kind, {}).items():
             value = state.get(prefix + "i/" + socket, 0)
-            if not _number(value) or value > limit:
+            if not _number(value) or value > maximum:
                 raise ValueError(f"{socket} exceeds geometry preview limit")
         if kind in ("GeometryNodeGroup", "ShaderNodeGroup"):
             child = state.get(prefix + "node_tree")
@@ -177,6 +203,21 @@ def _validate(state):
                 if not _text(child):
                     raise ValueError("Invalid nested group name")
                 refs.add(child)
+    for key, spec in state.items():
+        # Restrict validation to the link fields. Node names may contain
+        # arbitrary punctuation, including slashes and the substring "link/".
+        length, _, rest = key.partition(":")
+        if not length.isascii() or not length.isdecimal() or len(length) > 3:
+            continue
+        if not rest[int(length):].startswith("/link/"):
+            continue
+        if not isinstance(spec, list) or not spec or len(spec) > 1024:
+            raise ValueError("Invalid group connection")
+        for edge in spec if isinstance(spec[0], list) else [spec]:
+            if (not isinstance(edge, list) or len(edge) != 3 or not _text(edge[0], limit)
+                    or "node/" + edge[0] not in state or not _text(edge[1])
+                    or type(edge[2]) is not bool):
+                raise ValueError("Invalid group connection")
     return family, refs
 
 

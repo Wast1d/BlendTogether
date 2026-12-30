@@ -88,6 +88,8 @@ def geometry():
     assert group.nodes["Ico Sphere"].as_pointer() == addr
     # Reject an unsupported importer before changing the local graph.
     for field, value in (("node/Bad", "GeometryNodeImportOBJ"),
+                         ("node/" + "x" * 100, "GeometryNodeMeshCube"),
+                         (shaders._prefix(ico.name) + "link/Radius", ["Unknown", "Missing", False]),
                          (shaders._prefix(ico.name) + "i/Subdivisions", 100000)):
         invalid = {**before, field: value}
         failures = {}
@@ -165,6 +167,30 @@ def shader():
     assert failures and any(s.item_type == "PANEL" for s in group.interface.items_tree)
 
 
+def override_material():
+    cube = bpy.data.objects["Cube"]
+    mat = bpy.data.materials.new("Override")
+    owner = bpy.data.node_groups.new("Coatings", "GeometryNodeTree")
+    socket(owner, "Geometry", "Geometry")
+    socket(owner, "Paint", "Material")
+    socket(owner, "Geometry", "Geometry", "OUTPUT")
+    mod = cube.modifiers.new("Paint", "NODES")
+    mod.show_viewport = False
+    mod.node_group = owner
+    settings = wire(modifiers.capture_modifiers(cube))
+    key = next(iter(settings[0]["inputs"]))
+    settings[0]["inputs"][key] = mat.name
+    modifiers.apply_modifiers(cube, settings)
+    assert modifiers.capture_modifiers(cube) == settings
+    groups, materials = {}, {}
+    nodegroups.collect(cube, groups, materials)
+    assert materials[mat.name] == mat
+    cube.modifiers.clear()
+    modifiers.apply_modifiers(cube, settings)
+    assert modifiers.capture_modifiers(cube) == settings
+    cube.modifiers.clear()
+
+
 def builtin_nodes():
     # Keep unsupported plug-in nodes and file readers outside the allowlist.
     graph = bpy.data.node_groups.new("Geometry library", "GeometryNodeTree")
@@ -181,5 +207,6 @@ assert bpy.app.background and not bpy.data.filepath
 geometry()
 nested_geometry()
 shader()
+override_material()
 builtin_nodes()
 print("Recreated native shader groups, nested geometry graphs and modifiers")
