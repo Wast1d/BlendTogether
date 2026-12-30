@@ -346,14 +346,18 @@ def _identity(data):
     return [counts, sha256(indices).hexdigest()]
 
 
-def capture_skin(obj):
-    """Sparse weights per group, plus armature modifier targets and stack indices."""
-    _guard(obj, "MESH")
-    modifiers = [
+def _skin_modifiers(obj):
+    return [
         {"name": m.name, "index": i, "target": m.object.name if m.object else "",
          "props": _read(m, _SKIN)}
         for i, m in enumerate(obj.modifiers) if m.type == "ARMATURE"
     ]
+
+
+def capture_skin(obj):
+    """Sparse weights per group, plus armature modifier targets and stack indices."""
+    _guard(obj, "MESH")
+    modifiers = _skin_modifiers(obj)
     names = [g.name for g in obj.vertex_groups]
     if len(names) > _MAX_BONES or len(modifiers) > 32:
         raise ValueError("Too many vertex groups or armature modifiers")
@@ -376,8 +380,10 @@ def capture_skin(obj):
 
 
 def _weights(obj, state, count=None):
-    if count is None:
-        count = len(obj.data.vertices)
+    return _weight_blocks(state, len(obj.data.vertices) if count is None else count)
+
+
+def _weight_blocks(state, count):
     names = state["groups"]
     if len(names) > _MAX_BONES or len(set(names)) != len(names):
         raise ValueError("Invalid vertex groups")
