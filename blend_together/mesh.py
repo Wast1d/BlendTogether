@@ -279,12 +279,12 @@ def _attr_layout(counts, domain, kind):
     return prop, dtype, count, count * np.dtype(dtype).itemsize
 
 
-def _position_blocks(result, positions, previous):
+def _position_blocks(result, positions, previous, prefix="p:"):
     stride = CHUNK * 3
     if len(positions) <= stride:
-        result["p:0"] = _column(positions, previous.get("p:0"))
+        result[prefix + "0"] = _column(positions, previous.get(prefix + "0"))
         return
-    keys = [f"p:{i // stride}" for i in range(0, len(positions), stride)]
+    keys = [f"{prefix}{i // stride}" for i in range(0, len(positions), stride)]
     packed = tuple(previous.get(k) for k in keys)
     old = _cached(packed, positions) if all(type(v) is str for v in packed) else None
     if old is not None:
@@ -334,7 +334,7 @@ def capture(mesh, previous=None, owner_index=None):
         layer = previous.get(key)
         prior = layer[2] if isinstance(layer, list) and len(layer) == 3 else None
         result[key] = [domain, kind, _column(values, prior)]
-    shapes.capture(mesh, result)
+    shapes.capture(mesh, result, previous)
     return result
 
 

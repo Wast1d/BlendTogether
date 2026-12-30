@@ -59,7 +59,7 @@ def _points(key):
     return key.points if hasattr(key, "points") else key.data
 
 
-def capture(data, state):
+def capture(data, state, previous=None):
     from . import mesh
     keys = data.shape_keys
     names = list(keys.key_blocks.keys()) if keys else []
@@ -72,7 +72,7 @@ def capture(data, state):
     state["shape_settings"] = {"relative": keys.use_relative, "eval_time": keys.eval_time}
     _settings(state["shape_settings"])
     indices = {n: i for i, n in enumerate(names)}
-    coords = np.empty(3 * count, "<f4")
+    previous = previous if isinstance(previous, dict) else {}
     for i, key in enumerate(keys.key_blocks):
         props = {"slider_min": key.slider_min, "slider_max": key.slider_max,
                  "relative": indices.get(key.relative_key.name, 0) if key.relative_key else 0,
@@ -84,11 +84,12 @@ def capture(data, state):
         points = _points(key)
         if len(points) != count:
             raise ValueError("Shape key point count differs from base mesh")
+        # _position_blocks can retain this column as an immutable cache entry.
+        coords = np.empty(3 * count, "<f4")
         points.foreach_get("co", coords)
         if not np.isfinite(coords).all():
             raise ValueError("Non-finite shape coordinates")
-        for start in range(0, count, mesh.CHUNK):
-            state[f"kp:{i}:{start // mesh.CHUNK}"] = mesh._pack(coords[3*start:3*(start+mesh.CHUNK)])
+        mesh._position_blocks(state, coords, previous, f"kp:{i}:")
 
 
 def prepare(data, owners, state, previous, count, rebuild):
