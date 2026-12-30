@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run via duet.py to check live lattice edits, Bézier curves and formatted text."""
+
+import sys
+from pathlib import Path
+
+import bpy
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import blender_advanced as peer
+from blender_lattice import cage, deform, positions
+from blend_together import register, ui, unregister
+
+
+def seed(cube):
+    obj = cage("Cage")
+    data = obj.data
+    data.interpolation_type_u = data.interpolation_type_v = data.interpolation_type_w = "KEY_LINEAR"
+    deform(cube, obj)
+
+    ink = bpy.data.materials.new("Ink")
+    accent = bpy.data.materials.new("Accent")
+    curve = bpy.data.curves.new("Ribbon data", "CURVE")
+    text = bpy.data.curves.new("Title data", "FONT")
+    for name, data in (("Ribbon", curve), ("Title", text)):
+        bpy.context.scene.collection.objects.link(bpy.data.objects.new(name, data))
+        data.materials.append(ink)
+        data.materials.append(accent)
+
+    curve.dimensions = "3D"
+    curve.bevel_depth = 0.0625
+    spline = curve.splines.new("BEZIER")
+    spline.bezier_points.add(2)
+    for point, co in zip(spline.bezier_points, ((-2, 0, 0), (0, 1, 2), (2, 0, 0))):
+        point.co = co
+        point.handle_left_type = point.handle_right_type = "AUTO"
+    spline.material_index = 1
+
+    text.body = "Blend À"
+    text.align_x = "CENTER"
+    text.size = 0.75
+    text.body_format[0].use_bold = True
+    text.body_format[1].use_italic = True
+    text.body_format[2].material_index = 1
+    bpy.context.view_layer.update()
+
+
+def check_objects(cube):
+    modifier = cube.modifiers["Warp"]
+    assert modifier.type == "LATTICE" and modifier.object == bpy.data.objects["Cage"]
+    for name in ("Ribbon", "Title"):
+        assert list(bpy.data.objects[name].data.materials) == [
+            bpy.data.materials["Ink"], bpy.data.materials["Accent"]]
+    curve = bpy.data.objects["Ribbon"].data
+    assert curve.dimensions == "3D" and curve.bevel_depth == 0.0625
+    spline = curve.splines[0]
+    assert spline.type == "BEZIER" and spline.material_index == 1
+    assert len(spline.bezier_points) == 3
+    assert tuple(spline.bezier_points[1].co) == (0, 1, 2)
+    assert spline.bezier_points[1].handle_right_type == "AUTO"
+    text = bpy.data.objects["Title"].data
+    assert text.body == "Blend À" and text.align_x == "CENTER" and text.size == 0.75
+    assert text.body_format[0].use_bold and text.body_format[1].use_italic
+    assert text.body_format[2].material_index == 1
+
+
+def start_edit(obj):
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.lattice.select_all(action="SELECT")
+    assert bpy.ops.transform.translate(value=(0.5, 0, 0)) == {"FINISHED"}
+
+
+def finish_edit(obj):
+    assert obj.mode == "EDIT" and obj.data.is_editmode
+    assert tuple(obj.data.points[0].co_deform) == (-0.25, -0.5, -0.5)
+    # A second local edit, made while the remote corner is pending, must survive.
+    bpy.ops.lattice.select_all(action="DESELECT")
+    obj.data.points[7].select = True
+    assert bpy.ops.transform.translate(value=(0, 0.25, 0)) == {"FINISHED"}
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def run():
+    cube = bpy.data.objects["Cube"]
+    initial = positions(cube).reshape(-1, 3)
+    shifted = initial + (0.5, 0, 0)
+    final = shifted.copy()
+    final[(initial == -1).all(axis=1), 2] += 0.5
+    final[(initial == 1).all(axis=1), 1] += 0.25
+
+    if not peer.host:
+        peer.wait("ready", False)
+    session = peer.Session("127.0.0.1", int(peer.port), peer.role, peer.token, peer.host, 0.08)
+    peer.session = ui.active = session
+    peer.until("initial state", lambda: session.replica and session.replica.revision >= 1)
+    if peer.host:
+        peer.signal("ready")
+        peer.until("other artist", lambda: len(session.peers) == 2)
+        seed(cube)
+        # The guest cannot exit Edit Mode until this deformation reaches us.
+        peer.until("live deformation", lambda: np.allclose(positions(cube), shifted.ravel()))
+        data = bpy.data.objects["Cage"].data
+        data.points[0].co_deform.z += 0.25
+        data.update_tag()
+        bpy.context.view_layer.update()
+    else:
+        peer.until("new objects", lambda: all(name in bpy.data.objects for name in
+                                             ("Cage", "Ribbon", "Title")) and "Warp" in cube.modifiers)
+        check_objects(cube)
+        obj = bpy.data.objects["Cage"]
+        start_edit(obj)
+        peer.until("deferred corner", lambda: any(k.startswith("lattice/") for k in session.deferred))
+        finish_edit(obj)
+
+    peer.until("combined deformation", lambda: not session.deferred and
+               np.allclose(positions(cube), final.ravel()))
+    check_objects(cube)
+    assert not session.adapter.failures and not session.replica.conflicts
+    if not peer.host:
+        peer.wait("ok")
+    peer.signal("ok")
+    peer.wait("ok", False)
+    print(peer.role, "live cage, deferred corners, curve and formatted text passed", flush=True)
+
+
+if __name__ == "__main__":
+    register()
+    try:
+        run()
+    finally:
+        unregister()
