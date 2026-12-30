@@ -30,6 +30,94 @@ def editor(bm):
     )
 
 
+def receive():
+    """Exercise the actual edit cage. Selection and pins belong only to this client."""
+    ob = bpy.context.object
+    data = ob.data
+    data.color_attributes.new(name="Red", type="BYTE_COLOR", domain="CORNER")
+    data.color_attributes.new(name="Green", type="FLOAT_COLOR", domain="POINT")
+    data.attributes.new("crease_edge", "FLOAT", "EDGE").data[0].value = 0.5
+    data.attributes.new("material_index", "INT", "FACE").data[0].value = 3
+    data.edges[0].use_seam = True
+    data.edges[1].use_edge_sharp = True
+    data.attributes.new(".sculpt_mask", "FLOAT", "POINT").data[0].value = 0.3
+    data.attributes.new(".sculpt_face_set", "INT", "FACE").data[0].value = 12
+    source = data.copy()
+    source.vertices[0].co.z = 2
+    source.attributes[".sculpt_mask"].data[2].value = 0.125
+    source.attributes[".sculpt_face_set"].data[2].value = 3
+    source.attributes["material_index"].data[2].value = 2
+    source.attributes["sharp_face"].data[2].value = False
+    source.edges[2].use_seam = True
+    source.edges[3].use_edge_sharp = True
+    source.attributes["crease_edge"].data[1].value = 0.75
+    source.attributes["Red"].data[2].color_srgb = (0.5, 0.75, 0.22, 0.33)
+    source.attributes["Green"].data[2].color = (0.58, 0.22, 0.99, 0.33)
+    source.uv_layers[0].uv[2].vector = (0.4, 0.51)
+    changed = mesh.capture(source)
+    raw = bmesh.new()
+    raw.from_mesh(source)
+    top = max(raw.faces, key=lambda f: f.calc_center_median().z)
+    extruded = bmesh.ops.extrude_face_region(raw, geom=[top])
+    moved = [v for v in extruded["geom"] if isinstance(v, bmesh.types.BMVert)]
+    bmesh.ops.translate(raw, verts=moved, vec=(0, 0, 1))
+    raw.to_mesh(source)
+    raw.free()
+    grown = mesh.capture(source)
+    bpy.data.meshes.remove(source)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="DESELECT")
+    bm = bmesh.from_edit_mesh(data)
+    bottom = min(bm.faces, key=lambda f: f.calc_center_median().z)
+    bottom.loops[0][bm.loops.layers.uv.active].pin_uv = True
+    v = bottom.verts[0]
+    v.select_set(True)
+    bm.select_history.add(v)
+    bm.faces.active = bottom
+    hidden = bottom.verts[1]
+    hidden.hide = True
+    selected_position, hidden_position = tuple(v.co), tuple(hidden.co)
+    bmesh.update_edit_mesh(data)
+    before = editmesh.capture(data)
+    objects = set(bpy.data.meshes)
+    assert editmesh.can_apply(data, changed, before)
+    with patch.object(editmesh, "_MAX_VERTS", 9):
+        assert not editmesh.can_apply(data, grown, before)
+    broken = {**changed, "a:UVMap": ["CORNER", "FLOAT2", "broken"]}
+    for bad in (broken, {**grown, "p:0": "truncated"}, {**grown, "shape_layout": ["Basis"]}):
+        try:
+            editmesh.apply(data, bad, before)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Malformed mesh accepted")
+        assert editmesh.capture(data) == before
+        assert set(bpy.data.meshes) == objects
+        assert v.is_valid and v.select and bm.faces.active == bottom
+
+    # No rebuilding for edits using the same connectivity and layer layout.
+    with patch.object(editmesh, "_replace", side_effect=AssertionError("unexpected rebuild")):
+        editmesh.apply(data, changed, before)
+    assert editmesh.capture(data) == changed
+    assert v.is_valid and bm.select_history.active == v
+    assert data.vertices[0].co.z != 2
+    for incoming, previous in ((grown, changed), (changed, grown)):
+        assert editmesh.can_apply(data, incoming, previous)
+        editmesh.apply(data, incoming, previous)
+        assert ob.mode == "EDIT" and bpy.context.object == ob
+        assert len(data.vertices) == 8
+        assert editmesh.capture(data) == incoming
+        assert set(bpy.data.meshes) == objects
+        assert tuple(bm.select_history.active.co) == selected_position
+        assert [tuple(p.co) for p in bm.verts if p.hide] == [hidden_position]
+        assert bm.faces.active.calc_center_median().z == -1
+        assert bm.faces.active.loops[0][bm.loops.layers.uv.active].pin_uv
+    bpy.ops.object.mode_set(mode="OBJECT")
+    assert mesh.capture(data) == changed
+    assert not editmesh.can_apply(data, grown, changed)
+    print("Edit mesh position, UV, color, flags, extrude, delete and local selection passed")
+
+
 def run():
     ob = bpy.context.object
     data = ob.data
@@ -126,3 +214,5 @@ def run():
 
 
 run()
+bpy.ops.wm.read_factory_settings(use_empty=False)
+receive()
