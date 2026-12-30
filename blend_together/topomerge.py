@@ -81,6 +81,11 @@ class _Snapshot:
                 # Deleting some old points and introducing others simultaneously
                 # is indistinguishable from a move followed by re-indexing.
                 raise ValueError("Ambiguous vertex correspondence")
+            # A position swap can look like two retained vertices trading all
+            # their incident faces. Never transfer local edits across that swap.
+            retained = [k for k in old if k in points]
+            if retained != [k for k in points if k in old]:
+                raise ValueError("Changed order of retained vertices")
 
         indices = mesh._read_indices(self.topology, counts).tolist()
         pairs = [(coords[indices[i]], coords[indices[i+1]]) for i in range(0, ne * 2, 2)]
@@ -121,14 +126,36 @@ class _Snapshot:
                 raise ValueError("Pure re-indexing")
 
 
+def _point_order(old, a, b):
+    # A previous rebase may have inserted vertices before some still-live
+    # indices. Keep each branch's surviving sequence as a subsequence so that
+    # another editor can rebase again against either accepted snapshot.
+    result = {}
+    keep = old.keys() & a.keys() & b.keys()
+    left = (p for p in a if p in keep or p not in old)
+    right = (p for p in b if p in keep or p not in old)
+    for anchor in old:
+        if anchor not in keep:
+            continue
+        for stream in (left, right):
+            for point in stream:
+                if point == anchor:
+                    break
+                result[point] = None
+        result[anchor] = None
+    result.update(dict.fromkeys(left))
+    result.update(dict.fromkeys(right))
+    return result
+
+
 def _combine(base, left, right):
     if not left.structural:
         return right.rows
     if not right.structural:
         return left.rows
     # Stable original order first, then a deterministic order for each patch.
-    rows = {}
-    for domain in ("POINT", "EDGE", "FACE"):
+    rows = {"POINT": _point_order(base.rows["POINT"], left.rows["POINT"], right.rows["POINT"])}
+    for domain in ("EDGE", "FACE"):
         old, a, b = (s.rows[domain] for s in (base, left, right))
         kept = {k: v for k, v in old.items() if k in a and k in b}
         for patch in (a, b):

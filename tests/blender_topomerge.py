@@ -14,13 +14,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from blend_together import editmesh, mesh, topomerge
 
 
-def edit(direction=1, operation="extrude"):
+def edit(direction=1, operation="extrude", x=0):
     data = bpy.context.object.data
     bpy.ops.object.mode_set(mode="EDIT")
     bpy.ops.mesh.select_mode(type="FACE")
     bpy.ops.mesh.select_all(action="DESELECT")
     bm = bmesh.from_edit_mesh(data)
-    face = max(bm.faces, key=lambda f: direction * f.calc_center_median().z)
+    faces = [f for f in bm.faces if abs(f.calc_center_median().x - x) <= 1]
+    face = max(faces, key=lambda f: direction * f.calc_center_median().z)
     face.select_set(True)
     bm.faces.active = face
     bmesh.update_edit_mesh(data, destructive=False)
@@ -73,6 +74,50 @@ def test_layers(data):
     mesh.apply(data, base, result)
     assert topomerge.merge(base, edit(-1, "delete"), uv) is None
     print("Corner UVs, per-point colors and edge seams preserved across topology changes")
+
+
+def test_rebase(data):
+    # Two disconnected cubes in one mesh permit four independent regions.
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.primitive_cube_add(location=(4, 0, 0))
+    bpy.ops.object.mode_set(mode="OBJECT")
+    base = mesh.capture(data)
+    edits = []
+    for x, direction in ((0, 1), (0, -1), (4, 1), (4, -1)):
+        patch = edit(direction, x=x)
+        edits.append(patch)
+        mesh.apply(data, base, patch)
+        assert mesh.capture(data) == base
+
+    def rebase(old, pending, accepted, count):
+        result = topomerge.merge(old, pending, accepted)
+        assert result is not None, (count, old["topology"]["counts"])
+        assert result == topomerge.merge(old, accepted, pending)
+        assert result["topology"]["counts"] == [16+4*count, 24+8*count, 12+4*count, 48+16*count]
+        mesh.preflight(data, result, base)
+        mesh.apply(data, result, base)
+        assert mesh.capture(data) == result
+        bpy.ops.object.mode_set(mode="EDIT")
+        assert editmesh.capture(data) == result
+        bpy.ops.object.mode_set(mode="OBJECT")
+        mesh.apply(data, base, result)
+        return result
+
+    # As in the relay, each losing sender rebases against each accepted
+    # revision, including the case where B's appended points sort before A's.
+    a, b, c, d = edits
+    ab = rebase(base, b, a, 2)
+    ac = rebase(base, c, a, 2)
+    ad = rebase(base, d, a, 2)
+    abc = rebase(a, ac, ab, 3)
+    abd = rebase(a, ad, ab, 3)
+    abcd = rebase(ab, abd, abc, 4)
+    mesh.apply(data, abcd, base)
+    for x in (0, 4):
+        z = [v.co.z for v in data.vertices if abs(v.co.x - x) <= 1]
+        assert sorted(z) == [-2] * 4 + [-1] * 4 + [1] * 4 + [2] * 4
+    mesh.apply(data, base, abcd)
+    print("Three sequential rebases of four concurrent extrusions preserved every island")
 
 
 def run():
@@ -130,8 +175,19 @@ def run():
     points[0] = points[1]
     assert topomerge.merge({**base, "p:0": mesh._pack(points)}, top, bottom) is None
     assert topomerge.merge(base, top, {**bottom, "p:99": bottom["p:0"]}) is None
+
+    # An extrusion combined with an unrelated move on one side leaves no
+    # reliable way to distinguish additions from replacements.
+    points = np.frombuffer(mesh._unpack(top["p:0"], 12*12), dtype="<f4").reshape(-1, 3).copy()
+    points[0, 2] += 0.125
+    assert topomerge.merge(base, {**top, "p:0": mesh._pack(points)}, bottom) is None
+    points[0, 2] -= 0.125
+    points[[0, 2]] = points[[2, 0]]
+    assert topomerge.merge(base, {**top, "p:0": mesh._pack(points)}, bottom) is None
     print("Opposite extrusions, deletions and moves round-tripped through native Edit Mode")
-    test_layers(data)
+    test_rebase(data)
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    test_layers(bpy.context.object.data)
 
 
 run()
