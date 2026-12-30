@@ -4,7 +4,7 @@
 import bpy
 import numpy as np
 
-from . import mesh
+from . import mesh, sync
 
 _DATA = ("stroke_depth_order", "stroke_thickness_space", "pixel_factor", "zdepth_offset")
 _LAYER = ("opacity", "hide", "line_change", "tint_factor", "tint_color", "blend_mode",
@@ -90,7 +90,7 @@ def _check_points(buf):
         raise ValueError("Invalid Grease Pencil point values")
 
 
-def capture(data, previous=None):
+def capture(data, previous=None, *, _buffers=None):
     """Frame fields contain ordered lists so concurrent append-only edits can merge."""
     _guard(data)
     if len(data.layers) > _MAX_LAYERS:
@@ -122,13 +122,16 @@ def capture(data, previous=None):
                 _check_points(buf)
                 props = _read(line, _STROKE)
                 _check_stroke(data, props)
-                lines.append({"props": props, "count": n, "points": mesh._pack(buf)})
+                blob = mesh._pack(buf)
+                if _buffers is not None:
+                    _buffers[blob] = buf
+                lines.append({"props": props, "count": n, "points": blob})
             block = {"type": frame.keyframe_type, "strokes": lines}
             state[key] = previous[key] if previous and previous.get(key) == block else block
     return state
 
 
-def _validate(data, state):
+def _validate(data, state, buffers):
     layout = state.get("layout") if isinstance(state, dict) else None
     if (not isinstance(layout, list) or len(layout) > _MAX_LAYERS
             or any(not isinstance(n, str) or not n or "\0" in n or len(n.encode()) > 127 for n in layout)
@@ -158,6 +161,8 @@ def _validate(data, state):
             raise ValueError("Too many Grease Pencil strokes")
         decoded = []
         frames[index][number] = (block, decoded)
+        # Validate even equivalent values (True compares equal to 1). The
+        # cached local buffers below avoid re-decoding unchanged frames.
         for line in block["strokes"]:
             if (not isinstance(line, dict) or line.keys() != {"props", "points", "count"}
                     or type(line["count"]) is not int or not 1 <= line["count"] <= _MAX_PER_STROKE):
@@ -167,8 +172,13 @@ def _validate(data, state):
             points += n
             if points > _MAX_POINTS:
                 raise ValueError("Too many Grease Pencil points")
-            buf = np.frombuffer(mesh._unpack(line["points"], n * 40), dtype="<f4").reshape((10, n))
-            _check_points(buf)
+            blob = line["points"]
+            if not isinstance(blob, str):
+                raise ValueError("Invalid Grease Pencil block")
+            buf = buffers.get(blob)
+            if buf is None or buf.shape != (10, n):
+                buf = np.frombuffer(mesh._unpack(blob, n * 40), dtype="<f4").reshape((10, n))
+                _check_points(buf)
             decoded.append(buf)
     return frames
 
@@ -179,6 +189,11 @@ def _draw(frame, block, decoded, old):
     # Preserve unchanged strokes and their local selection, including strokes
     # after erased lines. Rebuild a suffix only if resizing would require a
     # quadratic series of point removals.
+    selected = []
+    for stroke in frame.strokes:
+        point_flags = np.empty(len(stroke.points), dtype="?")
+        stroke.points.foreach_get("select", point_flags)
+        selected.append((stroke.select, point_flags))
     start = 0
     while start < min(len(old), len(lines)) and old[start] == lines[start]:
         start += 1
@@ -187,7 +202,7 @@ def _draw(frame, block, decoded, old):
         for stroke in list(frame.strokes)[start:start + removed]:
             frame.strokes.remove(stroke)
     existing = list(frame.strokes)
-    selected = [s.select for s in existing]
+
     for i in range(start, len(lines)):
         line = lines[i]
         if i < len(existing) and line == old[i + removed]:
@@ -203,8 +218,15 @@ def _draw(frame, block, decoded, old):
             stroke.points.add(count=missing)
         _channels(stroke.points, decoded[i], "foreach_set")
         stroke.points.update()
-        if i >= len(existing) and i < len(selected) and selected[i]:
-            stroke.select = True
+    for stroke, src in zip(frame.strokes, sync.stroke_indices(old, lines)):
+        flags = np.zeros(len(stroke.points), dtype="?")
+        if src is None:
+            stroke.select = False
+        else:
+            stroke.select, prev = selected[src]
+            n = min(len(flags), len(prev))
+            flags[:n] = prev[:n]
+        stroke.points.foreach_set("select", flags)
 
 
 def apply(data, state, previous=None):
@@ -213,8 +235,9 @@ def apply(data, state, previous=None):
     if (data.use_stroke_edit_mode or data.is_stroke_sculpt_mode
             or data.is_stroke_weight_mode or data.is_stroke_vertex_mode):
         raise ValueError("Finish editing the Grease Pencil drawing first")
-    frames = _validate(data, state)
-    current = capture(data, previous)
+    buffers = {}
+    current = capture(data, _buffers=buffers)
+    frames = _validate(data, state, buffers)
     if state == current:
         return
     names = state["layout"]

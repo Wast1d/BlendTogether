@@ -11,7 +11,7 @@ import math
 import bpy
 import numpy as np
 
-from . import mesh
+from . import mesh, sync
 
 _MAX_LAYERS = 128
 _MAX_FRAMES = 4096
@@ -126,7 +126,7 @@ def _check_points(points, names):
             raise ValueError("Invalid Grease Pencil radius")
 
 
-def _capture_strokes(drawing, counts):
+def _capture_strokes(drawing, counts, buffers):
     if not drawing or drawing.type != "DRAWING" or drawing.user_count > 1:
         raise ValueError("Grease Pencil drawing references and shared drawings are local")
     n = len(drawing.strokes)
@@ -170,12 +170,15 @@ def _capture_strokes(drawing, counts):
                 or points[k][start:end].any()]
         rows = (values[start:end] if used == names else
                 np.column_stack([points[k][start:end] for k in used]))
-        strokes.append([end - start, used, mesh._pack(rows), props])
+        blob = mesh._pack(rows)
+        if buffers is not None:
+            buffers[blob] = (used, rows)
+        strokes.append([end - start, used, blob, props])
         start = end
     return strokes
 
 
-def capture(data, previous=None):
+def capture(data, previous=None, *, _buffers=None):
     _guard(data)
     layout = data.layers.keys()
     _validate_layout(layout)
@@ -195,13 +198,14 @@ def capture(data, previous=None):
             raise ValueError("Too many Grease Pencil frames")
         for frame in layer.frames:
             key = f"f:{i}:{frame.frame_number}"
-            value = dict(type=frame.keyframe_type, strokes=_capture_strokes(frame.drawing, counts))
+            value = dict(type=frame.keyframe_type, strokes=_capture_strokes(frame.drawing, counts, _buffers))
             if previous is not None and value == previous.get(key):
                 value = previous[key]
             state[key] = value
     return previous if previous == state else state
 
-def _decode(strokes, budget):
+
+def _decode(strokes, budget, buffers):
     if not isinstance(strokes, list) or len(strokes) > budget[0]:
         raise ValueError("Too many Grease Pencil strokes")
     budget[0] -= len(strokes)
@@ -216,9 +220,17 @@ def _decode(strokes, budget):
             raise ValueError("Invalid Grease Pencil point layout")
         budget[1] -= n
         _check_curves(props)
-        width = sum(_LAYOUT[_POINT[k]][1] for k in names)
-        values = np.frombuffer(mesh._unpack(blob, n * width * 4), "<f4").reshape(n, width)
-        _check_points(values, names)
+        if not isinstance(blob, str):
+            raise ValueError("Invalid Grease Pencil block")
+        # Only trust exact bytes, channel names and counts read from this
+        # drawing on the main thread. A remote digest alone is insufficient.
+        cached = buffers.get(blob)
+        if cached and cached[0] == names and len(cached[1]) == n:
+            values = cached[1]
+        else:
+            width = sum(_LAYOUT[_POINT[k]][1] for k in names)
+            values = np.frombuffer(mesh._unpack(blob, n * width * 4), "<f4").reshape(n, width)
+            _check_points(values, names)
         decoded.append((names, values, props))
     if not decoded:
         return [], {}
@@ -250,7 +262,7 @@ def _decode(strokes, budget):
     return sizes, attrs
 
 
-def _plan(state, current):
+def _plan(state, current, buffers):
     if not isinstance(state, dict) or state.get("depth") not in ("2D", "3D"):
         raise ValueError("Invalid Grease Pencil state")
     layout = state.get("layout")
@@ -271,15 +283,43 @@ def _plan(state, current):
                 or key != f"f:{i}:{frame}" or not isinstance(value, dict)
                 or value.get("type") not in frame_types):
             raise ValueError("Invalid Grease Pencil keyframe")
-        decoded = _decode(value.get("strokes"), budget)
         if current["layout"] == layout and value == current.get(key):
+            # Charge unchanged, locally validated geometry to global limits.
+            rows = current[key]["strokes"]
+            budget[0] -= len(rows)
+            budget[1] -= sum(row[0] for row in rows)
+            if min(budget) < 0:
+                raise ValueError("Grease Pencil drawing exceeds transfer limits")
             decoded = None
+        else:
+            decoded = _decode(value.get("strokes"), budget, buffers)
         frames[i][frame] = (value["type"], decoded)
     return frames
 
 
-def _write(drawing, sizes, attrs):
-    # Keep surviving elements and their local selection where possible.
+def _selection(drawing, old, new):
+    # Blender index-based resizing truncates the tail even if the artist
+    # erased the first stroke. Restore surviving selections by stroke.
+    attr = drawing.attributes.get(".selection")
+    if not attr or not old or not new:
+        return None
+    by_point = attr.domain == "POINT"
+    selected = _column(attr)
+    offsets = np.cumsum([0] + [s[0] if by_point else 1 for s in old])
+    result = np.zeros(sum(row[0] for row in new) if by_point else len(new), dtype=selected.dtype)
+    start = 0
+    for i, index in enumerate(sync.stroke_indices(old, new)):
+        length = new[i][0] if by_point else 1
+        if index is not None:
+            n = min(length, old[index][0] if by_point else 1)
+            offset = offsets[index]
+            result[start:start + n] = selected[offset:offset + n]
+        start += length
+    return result
+
+
+def _write(drawing, old, new, sizes, attrs):
+    selection = _selection(drawing, old, new)
     count = len(drawing.strokes)
     if count > len(sizes):
         drawing.remove_strokes(indices=list(range(len(sizes), count)))
@@ -301,15 +341,18 @@ def _write(drawing, sizes, attrs):
         if not attr:
             attr = drawing.attributes.new(name, kind, domain)
         attr.data.foreach_set(_LAYOUT[kind][0], column.ravel())
+    if selection is not None:
+        drawing.attributes[".selection"].data.foreach_set("value", selection)
     drawing.tag_positions_changed()
 
 
 def apply(data, state, previous=None):
     """Validate all frames and the local drawing before changing any layers."""
-    current = capture(data, previous)
+    buffers = {}
+    current = capture(data, _buffers=buffers)
     if state == current:
         return
-    planned = _plan(state, current)
+    planned = _plan(state, current, buffers)
     layout = state["layout"]
     layers = data.layers
     if data.animation_data and current["layout"] != layout:
@@ -343,5 +386,8 @@ def apply(data, state, previous=None):
             kind, decoded = planned[i][frame.frame_number]
             if decoded is not None:
                 frame.keyframe_type = kind
-                _write(frame.drawing, *decoded)
+                index = current["layout"].index(name) if name in current["layout"] else None
+                old = current.get(f"f:{index}:{frame.frame_number}", {}).get("strokes", [])
+                new = state[f"f:{i}:{frame.frame_number}"]["strokes"]
+                _write(frame.drawing, old, new, *decoded)
     data.update_tag()

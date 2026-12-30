@@ -56,6 +56,84 @@ def line(drawing, length, offset):
     drawing.tag_positions_changed()
 
 
+def test_wire_replication():
+    key, topic = "f:0:1", "pencil/Ink"
+
+    def snapshot(*strokes):
+        return {topic: {"layout": ["Lines"], key: {"type": "KEYFRAME", "strokes": list(strokes)}}}
+
+    def join(name, stored, revision):
+        return sync.Replica(dict(client=name, state=json.loads(json.dumps(stored)),
+                                 revision=revision), None)
+
+    stored = {}
+    original = snapshot("A", "B", "C")
+    host = join("A", stored, 0)
+    host.observe({}, original)
+    stored = sync.updated(stored, host.outgoing())
+    peers = [join(name, stored, 1) for name in "ABC"]
+    assert all(p.server == original for p in peers)
+    revision = 1
+    for changes, expected in (
+        ([snapshot("a", "B", "C"), snapshot("A", "b", "C"), snapshot("A", "B", "C", "D")],
+         snapshot("a", "b", "C", "D")),
+        ([snapshot("a", "b", "C", "D", v) for v in "EFG"],
+         snapshot("a", "b", "C", "D", "E", "F", "G")),
+    ):
+        for client, value in zip(peers, changes):
+            client.observe(client.server, value)
+        attempts = [p.outgoing() for p in peers]
+        for client, offer in zip(peers, attempts):
+            if offer["base"] < revision:
+                client.receive(dict(type="retry", seq=offer["seq"], revision=revision))
+                offer = client.outgoing()
+            assert offer["base"] == revision
+            assert len(offer["changes"][topic]) == 1
+            assert next(iter(offer["changes"][topic])).startswith("s:")
+            revision += 1
+            stored = sync.updated(stored, offer)
+            for p in peers:
+                p.receive(dict(offer, client=client.client, revision=revision))
+        assert not any(p.conflicts or p.pending for p in peers)
+        assert all(p.server == p.wanted == expected for p in peers)
+        assert join("Late", stored, revision).server == expected
+    # Erase an entire drawing, including all flattened stroke fields.
+    peers[0].observe(expected, snapshot())
+    stored = sync.updated(stored, peers[0].outgoing())
+    assert join("Last", stored, revision + 1).server == snapshot()
+
+
+def test_selection_and_cache():
+    data = pencil.blocks().new("Source selection")
+    target = pencil.blocks().new("Selection")
+    drawing = data.layers.new("Ink").frames.new(1).drawing
+    for i in range(3):
+        line(drawing, 4, i)
+    before = copy(data, target)
+    dst = target.layers[0].frames[0].drawing
+    for stroke in dst.strokes:
+        for point in stroke.points:
+            point.select = False
+    dst.strokes[1].points[0].select = True
+    drawing.remove_strokes(indices=[0])
+    after = state(data)
+    with patch.object(pencil.mesh, "_unpack", side_effect=AssertionError("decoded a survivor")):
+        pencil.apply(target, after)
+        assert dst.strokes[0].points[0].select and not dst.strokes[1].points[0].select
+    pencil.apply(target, before)
+    assert dst.strokes[1].points[0].select and not dst.strokes[0].points[0].select
+    props = deepcopy(before)
+    props["l:0"]["opacity"] = 0.125
+    with patch.object(pencil.mesh, "_unpack", side_effect=AssertionError("decoded unchanged frame")):
+        pencil.apply(target, props)
+    assert state(target) == props
+    # Even a claimed previous snapshot cannot authorize malformed input.
+    bad = deepcopy(before)
+    bad["f:0:1"]["strokes"][0][2] = "malformed"
+    reject(pencil.apply, target, bad, bad)
+    assert state(target) == props
+
+
 def native_brush():
     # Earlier releases expose the operator with no executable background
     # callback. On 5.3+, replay a real brush and check the new timing/UV data.
@@ -181,6 +259,8 @@ def run():
 
 
 if bpy.app.version >= (4, 3, 0):
+    test_wire_replication()
+    test_selection_and_cache()
     run()
     if bpy.app.version >= (5, 3, 0):
         native_brush()

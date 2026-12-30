@@ -41,9 +41,84 @@ def updated(state, patch):
     return result
 
 
-def merge_drawing(base, local, remote):
-    # Existing strokes keep their positions in the list. Only treat a new
-    # tail as an append if both peers retained the complete original prefix.
+def _flat(key, value):
+    """Split only the wire representation. The relay can retain individual
+    strokes and a late joiner can reconstruct a complete ordered drawing."""
+    if not key.startswith("pencil/"):
+        return value
+    fields = {}
+    for name, block in value.items():
+        if name.startswith("f:"):
+            fields[name] = {"type": block["type"]}
+            prefix = "s" + name[1:] + ":"
+            for i, row in enumerate(block["strokes"]):
+                fields[prefix + str(i)] = row
+        else:
+            fields[name] = block
+    return fields
+
+
+def _drawing(fields):
+    result, strokes = {}, {}
+    for name, value in fields.items():
+        if name.startswith("s:"):
+            frame, _, index = name.rpartition(":")
+            if not index.isascii() or not index.isdecimal() or len(index) > 5 or str(int(index)) != index:
+                raise ValueError("Invalid Grease Pencil stroke index")
+            strokes.setdefault("f" + frame[1:], {})[int(index)] = value
+        else:
+            result[name] = value
+    for name, value in result.items():
+        if not name.startswith("f:"):
+            continue
+        rows = strokes.pop(name, {})
+        if not isinstance(value, dict) or set(value) != {"type"} or (rows and max(rows) >= len(rows)):
+            raise ValueError("Invalid Grease Pencil frame or missing stroke. Update all clients.")
+        result[name] = {"type": value["type"], "strokes": [rows[i] for i in range(len(rows))]}
+    if strokes:
+        raise ValueError("Grease Pencil stroke without a keyframe")
+    return result
+
+
+def _welcome(state):
+    result = state.copy()
+    for topic, value in state.items():
+        # A local snapshot (used by offline drivers) is already nested.
+        if topic.startswith("pencil/") and not any(
+                k.startswith("f:") and isinstance(v, dict) and "strokes" in v for k, v in value.items()):
+            result[topic] = _drawing(value)
+    return result
+
+
+def stroke_indices(old, new):
+    """Map new strokes to surviving old ones, keeping selection local.
+    Geometry blocks are immutable strings in both modern and legacy rows."""
+    def identity(row):
+        if isinstance(row, dict):
+            return row.get("points")
+        if isinstance(row, list) and len(row) == 4:
+            return row[2]
+        return row
+
+    positions = {}
+    for i in reversed(range(len(old))):
+        positions.setdefault(identity(old[i]), []).append(i)
+    indices = []
+    for row in new:
+        candidates = positions.get(identity(row))
+        indices.append(candidates.pop() if candidates else None)
+    # A point edit changes the packed geometry. Retain the old index unless
+    # another stroke has already claimed it by exact geometry.
+    used = set(indices)
+    for i, index in enumerate(indices):
+        if index is None and i < len(old) and i not in used:
+            indices[i] = i
+    return indices
+
+
+def merge_drawing(base, local, remote, conflicts, topic):
+    # Erasure and reordering are structural. Do not silently resurrect a
+    # deleted line or apply a point edit to a different stroke.
     if not all(isinstance(d, dict) and isinstance(d.get("strokes"), list)
                for d in (local, remote)):
         return None
@@ -58,9 +133,23 @@ def merge_drawing(base, local, remote):
         return None
     left, right = local["strokes"], remote["strokes"]
     n = len(original)
-    if left[:n] != original or right[:n] != original:
+    if len(left) < n or len(right) < n:
         return None
-    return {**remote, "strokes": right + left[n:]}
+    for rows in (left, right):
+        if rows[:n] != original and any(
+                src is not None and src != i for i, src in enumerate(stroke_indices(original, rows))):
+            return None
+    result = right.copy()
+    for i, old in enumerate(original):
+        if left[i] == old or left[i] == right[i]:
+            continue
+        if right[i] != old:
+            conflicts.add(topic)
+        else:
+            result[i] = left[i]
+    if left[n:] != right[n:]:
+        result.extend(left[n:])
+    return {**remote, "strokes": result}
 
 
 def merge(topic, base, local, remote, conflicts, geometry):
@@ -89,7 +178,7 @@ def merge(topic, base, local, remote, conflicts, geometry):
             continue
         if original != theirs:
             if topic.startswith("pencil/") and key.startswith("f:"):
-                drawing = merge_drawing(original, ours, theirs)
+                drawing = merge_drawing(original, ours, theirs, conflicts, topic)
                 if drawing is not None:
                     merged[key] = drawing
                     continue
@@ -112,7 +201,7 @@ class Replica:
     def __init__(self, welcome, geometry):
         self.client = welcome["client"]
         self.revision = welcome["revision"]
-        self.server = welcome["state"]
+        self.server = _welcome(welcome["state"])
         self.wanted = self.server.copy()
         self.geometry = geometry
         self.seq = 0
@@ -139,8 +228,8 @@ class Replica:
     def outgoing(self):
         if self.waiting is not None or not self.pending:
             return None
-        patch = difference({k: self.server[k] for k in self.pending if k in self.server},
-                           {k: self.wanted[k] for k in self.pending if k in self.wanted})
+        patch = difference({k: _flat(k, self.server[k]) for k in self.pending if k in self.server},
+                           {k: _flat(k, self.wanted[k]) for k in self.pending if k in self.wanted})
         if not any(patch.values()):
             self.pending.clear()
             return None
@@ -157,9 +246,18 @@ class Replica:
         if message["type"] != "patch" or message["revision"] != self.revision + 1:
             raise ValueError("Revision gap. Rejoin to resynchronize.")
         before = self.server
-        self.server = updated(before, message)
-        self.revision += 1
         affected = message["changes"].keys() | message["remove"].keys() | set(message["drop"])
+        drawings = [k for k in affected if k.startswith("pencil/")]
+        wire = before.copy() if drawings else before
+        for key in drawings:
+            if key in before:
+                wire[key] = _flat(key, before[key])
+        accepted = updated(wire, message)
+        for key in drawings:
+            if key in accepted:
+                accepted[key] = _drawing(accepted[key])
+        self.server = accepted
+        self.revision += 1
         if message["client"] == self.client:
             if self.waiting != message["seq"]:
                 raise ValueError("Unexpected acknowledgement")

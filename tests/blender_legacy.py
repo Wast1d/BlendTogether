@@ -92,6 +92,17 @@ def test_drawings():
     assert t.layers.active.info == layer.info and t.layers[0].select
     assert replica.select and replica.strokes[1].select
 
+    # A peer inserts a stroke before our selected stroke and then erases it.
+    replica.strokes[1].points[0].select = True
+    inserted = wire(after)
+    inserted["f:0:1"]["strokes"].insert(0, inserted["f:0:12"]["strokes"][0])
+    with patch.object(pencil.mesh, "_unpack", side_effect=AssertionError("decoded a survivor")):
+        pencil.apply(t, inserted)
+        assert replica.strokes[2].select and replica.strokes[2].points[0].select
+        assert not replica.strokes[1].select
+        pencil.apply(t, after)
+        assert replica.strokes[1].select and replica.strokes[1].points[0].select
+
     # Distinct keyframes merge. The second peer also sends edits back to the first.
     line.points[0].strength = 0.375
     t.layers[0].frames[1].strokes[0].points[0].pressure = 0.125
