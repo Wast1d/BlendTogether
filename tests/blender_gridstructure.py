@@ -59,9 +59,10 @@ def branch(original, previous, signs, delete):
     return obj, geometry, detail, rings
 
 
-def exercise(original, delete):
+def exercise(original, delete, anchor):
     base = mesh.capture(original.data)
-    initial = sculpt.capture(original)
+    initial = sculpt.capture(original, anchor)
+    assert initial["cage"] == anchor["cage"] != base["p:0"]
     artist, left, local, a = branch(original, initial, (1,), delete)
     _, right, remote, b = branch(original, initial, (-1,), delete)
     _, final, reference, rings = branch(original, initial, (1, -1), delete)
@@ -132,13 +133,16 @@ def run():
     surface += np.random.default_rng(42).uniform(-0.2, 0.2, surface.shape).astype("<f4")
     sculpt.reshape(original, mod, surface)
     mod.levels = 1
+    anchor = sculpt.capture(original)
+    original.data.vertices[2].co.x += 0.125
+    original.data.update()
     original.shape_key_add(name="Basis")
     smile = original.shape_key_add(name="Smile")
     smile.data[0].co.x += 0.25
     smile.value = 0.375
     original.active_shape_key_index = 0
     original.vertex_groups.new(name="Weights").add([0], 0.375, "REPLACE")
-    results = [exercise(original, delete) for delete in (False, True)]
+    results = [exercise(original, delete, anchor) for delete in (False, True)]
     with tempfile.TemporaryDirectory() as work:
         path = str(Path(work) / "structure.blend")
         bpy.context.preferences.filepaths.file_preview_type = "NONE"

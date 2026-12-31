@@ -75,6 +75,12 @@ class _Grid:
                 if ring[i] not in touched:
                     loop.copy_from(old[(i + offset - start) % len(ring)])
         self.write()
+        # A previous cage move can predate the structural patch. Donor
+        # displacement grids were published in the room's original frame,
+        # which may differ from both the old and the merged cage positions.
+        frame = sculpt._reference(detail, sculpt._cage(self.obj.data))
+        if frame is not None:
+            sculpt._set_cage(self.obj.data, frame)
         n = detail["topology"][2]
         points = mesh._read_positions(None, [n], detail, None).reshape(-1, 3)
         sculpt.modifier(self.obj).levels = detail["topology"][1]
@@ -101,8 +107,6 @@ def _grid(geometry, detail, identities, *, blank=False):
             for key in sculpt.LEVELS:
                 setattr(mod, key, detail["settings"][key])
         else:
-            if sculpt._reference(detail, sculpt._cage(obj.data)) is not None:
-                raise ValueError("Multires topology merge needs matching cage positions")
             sculpt._apply(obj, detail, verify=True)
         bm = bmesh.new()
         try:
