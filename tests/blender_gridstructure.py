@@ -121,6 +121,41 @@ def exercise(original, delete, anchor):
     return artist.name, reference
 
 
+def mixed(original, anchor, delete):
+    base = mesh.capture(original.data)
+    _, final, edited, rings = branch(original, anchor, (1,), delete)
+    faces = [(0, i) for i in rings.values()]
+    for sign in (-1, 1):
+        donor = original.copy()
+        donor.data = original.data.copy()
+        bpy.context.scene.collection.objects.link(donor)
+        sculpt._isolate_basis(donor)
+        mod = sculpt.modifier(donor)
+        mod.levels = mod.total_levels
+        high = sculpt._coords(donor)
+        brush = high[:, 2] * sign > 0.6
+        assert brush.any()
+        high[brush, 0] += 0.04
+        high[brush, 2] += 0.025
+        sculpt.reshape(donor, mod, high)
+        mod.levels = 1
+        stroke = sculpt.capture(donor, anchor)
+        merged = gridstructure.merge(final, final, base, edited, stroke, faces, base, anchor)
+        if sign == 1:
+            assert merged is None, "A stroke across the changed rim must not be discarded"
+            continue
+        _, _, reference, _ = branch(donor, stroke, (1,), delete)
+        # Native extrusion can allocate new edges in a different order each
+        # time. Require a bijection of displaced points in local space.
+        actual, expected = points(merged), points(reference)
+        assert merged["topology"] == edited["topology"] and actual.shape == expected.shape
+        distance = np.linalg.norm(actual[:, None] - expected[None], axis=-1)
+        nearest = np.argmin(distance, axis=1)
+        assert len(set(nearest)) == len(actual)
+        np.testing.assert_allclose(actual, expected[nearest], rtol=2e-6, atol=2e-6)
+        assert np.max(abs(actual - points(edited))) > 0.02
+
+
 def run():
     assert bpy.app.background and not bpy.data.filepath
     original = bpy.context.object
@@ -134,6 +169,8 @@ def run():
     sculpt.reshape(original, mod, surface)
     mod.levels = 1
     anchor = sculpt.capture(original)
+    for delete in (False, True):
+        mixed(original, anchor, delete)
     original.data.vertices[2].co.x += 0.125
     original.data.update()
     original.shape_key_add(name="Basis")
@@ -153,7 +190,7 @@ def run():
             compare(sculpt.capture(artist), reference)
             assert artist.vertex_groups["Weights"].weight(0) == 0.375
             assert artist.data.shape_keys.key_blocks["Smile"].value == 0.375
-    print("Multires opposite extrusions, deletions, keys, weights, conflicts and persistence passed")
+    print("Multires extrusions, deletions, concurrent sculpts, keys, weights and persistence passed")
 
 
 run()

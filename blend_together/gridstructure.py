@@ -122,6 +122,13 @@ def _combine(final, base, branches, details, faces):
     touched = [branch.changed(base) for branch in branches]
     if touched[0] & touched[1]:
         raise ValueError("Overlapping Multires patches")
+    # A sculpt-only donor can contribute all unaffected corners. Restore
+    # its original grids along the opposing patch first, including deleted
+    # faces. The whole-surface check below rejects even a shared rim stroke.
+    for side in (0, 1):
+        if not touched[side] and touched[1 - side]:
+            touched[side] = {point for ring, _, _ in base.rows.values() for point in ring
+                             if point not in touched[1 - side]}
     for branch, changed, detail in zip(branches, touched, details):
         branch.verify_untouched(base, changed, detail)
     for identity, (side, index) in zip(final.ids, faces):
