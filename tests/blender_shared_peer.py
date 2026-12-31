@@ -8,7 +8,7 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_advanced as peer
-from blend_together import register, ui, unregister
+from blend_together import register, shaders, ui, unregister
 
 
 def run():
@@ -21,9 +21,29 @@ def run():
         cube.keyframe_insert(data_path="location", index=0, frame=1)
         cube.location.x = 2
         cube.keyframe_insert(data_path="location", index=0, frame=31)
+        cube.shape_key_add(name="Basis")
+        blink = cube.shape_key_add(name='Blink "L"')
+        cube.shape_key_add(name="Smile")
+        bsdf = cube.active_material.node_tree.nodes["Principled BSDF"]
+        tint = bsdf.inputs["Base Color"]
+        constraint = cube.constraints.new("COPY_SCALE")
+        constraint.target = sc.camera
+        bpy.ops.object.armature_add()
+        bone = bpy.context.object.pose.bones[0]
+        bone.name = 'Bone "A"'
+        for frame, amount in ((1, 0.25), (31, 0.75)):
+            blink.value = amount
+            blink.keyframe_insert(data_path="value", frame=frame)
+            tint.default_value[0] = amount
+            tint.keyframe_insert(data_path="default_value", index=0, frame=frame)
+            constraint.influence = amount
+            constraint.keyframe_insert(data_path="influence", frame=frame)
+            bone.location.x = amount
+            bone.keyframe_insert(data_path="location", index=0, frame=frame)
+            bone.rotation_quaternion.y = amount
+            bone.keyframe_insert(data_path="rotation_quaternion", index=2, frame=frame)
         sc.frame_set(21)
-        sc.camera.data.dof.focus_object = bpy.data.objects["Cube"]
-        bpy.data.objects["Cube"].constraints.new("COPY_SCALE").target = sc.camera
+        sc.camera.data.dof.focus_object = cube
     else:
         peer.wait("ready", False)
     room = ui.active = peer.session = peer.Session(
@@ -36,6 +56,12 @@ def run():
     assert sc.frame_current == 21 and sc.render.fps == 60
     assert sc.camera.data.dof.focus_object == bpy.data.objects["Cube"]
     assert bpy.data.objects["Cube"].constraints[0].target == sc.camera
+    cube = bpy.data.objects["Cube"]
+    keys = cube.data.shape_keys.key_blocks
+    bone = bpy.data.objects["Armature"].pose.bones[0]
+    bsdf = cube.active_material.node_tree.nodes["Principled BSDF"]
+    tint = bsdf.inputs["Base Color"]
+    initial = room.replica.server
     text = bpy.data.texts["Notes"]
     assert text.as_string() == "first\nsecond"
     peer.signal("pause")
@@ -43,7 +69,13 @@ def run():
     text.from_string("host\nsecond" if peer.host else "first\nguest")
     if not peer.host:
         sc.frame_set(38, subframe=0.5)
-        bpy.data.objects["Cube"].location.y = 5
+        cube.location.y = 5
+        keys["Smile"].value = 0.5
+        bone.location.y = 2
+        bone.rotation_quaternion.z = 0.125
+        cube.constraints[0].use_y = False
+        tint.default_value[2] = 0.125
+        bsdf.inputs["Roughness"].default_value = 0.25
         sc.render.fps = 30
     room.process([], time.monotonic())
     peer.signal("queued")
@@ -52,7 +84,29 @@ def run():
                and sc.frame_current == 38 and sc.frame_subframe == 0.5 and sc.render.fps == 30
                and bpy.data.objects["Cube"].location.y == 5
                and not room.replica.waiting and not room.replica.pending)
-    assert bpy.data.objects["Cube"].location.x == 2
+    assert cube.location.x == 2
+    assert keys["Smile"].value == 0.5 and keys['Blink "L"'].value == 0.75
+    assert tuple(bone.location[:2]) == (0.75, 2)
+    assert tuple(bone.rotation_quaternion[2:]) == (0.75, 0.125)
+    assert not cube.constraints[0].use_y and cube.constraints[0].influence == 0.75
+    assert tint.default_value[0] == 0.75 and tint.default_value[2] == 0.125
+    assert bsdf.inputs["Roughness"].default_value == 0.25
+    # Each packet includes the edited members of the vectors and stacks
+    # without changing stored values for the evaluated axes.
+    state = room.replica.server
+    assert state["object/Cube"]["location"][0] == initial["object/Cube"]["location"][0]
+    assert (state["object/Cube"]["constraints"][0]["props"]["influence"]
+            == initial["object/Cube"]["constraints"][0]["props"]["influence"])
+    assert state["mesh/Cube"]["shape_value:1"] == initial["mesh/Cube"]["shape_value:1"]
+    pose = "rig/Armature"
+    loc, rot = "location/" + bone.name, "rotation/" + bone.name
+    assert state[pose][loc][0] == initial[pose][loc][0]
+    assert state[pose][rot][1][2] == initial[pose][rot][1][2]
+    material = "material/" + cube.active_material.name
+    socket = shaders._prefix(bsdf.name) + "i/" + shaders._sid(tint)
+    assert state[material][socket][0] == initial[material][socket][0]
+    room.process([], time.monotonic())
+    assert not room.replica.waiting and not room.replica.pending
     assert not room.replica.conflicts, room.replica.conflicts
     assert not room.adapter.failures, room.adapter.failures
     peer.signal("ok")

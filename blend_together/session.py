@@ -20,6 +20,128 @@ from .relay import check_visual, ProtocolError
 _REJOIN = {}
 
 
+def _animated_field(domain, name, path, sample):
+    """Match an allowed RNA path to its serialized topic and nested field."""
+    animation = scene.animation
+    topic = domain.removesuffix("_tree") + "/" + name
+    if domain == "keys":
+        topic = "mesh/" + sample.get("object/" + name, {}).get("data", "")
+        if path == "eval_time":
+            return topic, ("shape_settings", "eval_time")
+        key = animation._SHAPE.fullmatch(path)
+        if key:
+            names = sample[topic]["shape_layout"]
+            index = names.index(bpy.utils.unescape_identifier(key[1]))
+            return topic, ("shape_value:" + str(index),)
+    elif domain == "object":
+        bone = animation._BONE.fullmatch(path)
+        if bone:
+            topic = "rig/" + name
+            suffix = "/" + bpy.utils.unescape_identifier(bone[1])
+            if bone[2].startswith("rotation_"):
+                return topic, ("rotation" + suffix, 1)
+            return topic, (bone[2] + suffix,)
+        constraint = animation._CONSTRAINT.fullmatch(path)
+        if constraint:
+            field = "constraints"
+            if constraint[1]:
+                topic = "rig/" + name
+                field += "/" + bpy.utils.unescape_identifier(constraint[1])
+            target = bpy.utils.unescape_identifier(constraint[2])
+            for i, row in enumerate(sample[topic][field] or ()):
+                if row["name"] == target:
+                    return topic, (field, i, "props", "influence")
+    elif domain == "camera" and path.startswith("dof."):
+        return topic, ("dof", path[4:])
+    elif domain.endswith("_tree") and animation._SOCKET.fullmatch(path):
+        tree = scene.Scene.animation_owner(domain + "/" + name, {})
+        if tree:
+            socket = tree.path_resolve(path.rsplit(".", 1)[0])
+            prefix = scene.shaders._prefix(socket.node.name)
+            side = "o/" if socket.is_output else "i/"
+            return topic, (prefix + side + scene.shaders._sid(socket),)
+    return topic, (path,)
+
+
+def _actions(state, touched):
+    """Limit channel lookups to owners whose data can actually be rewritten."""
+    actions = set()
+    keys = False
+    for topic in touched:
+        kind, _, name = topic.partition("/")
+        if kind in {"camera", "light", "object", "material"}:
+            actions.add("anim/" + topic)
+        if kind in {"material", "emitter", "world", "group"}:
+            actions.add("anim/" + kind + "_tree/" + name)
+        elif kind == "rig":
+            actions.add("anim/object/" + name)
+        elif kind == "mesh" and state.get(topic, {}).get("shape_layout"):
+            keys = True
+    if keys:
+        actions.update(k for k in state if k.startswith("anim/keys/"))
+    return actions
+
+
+def _with_evaluation(state, reference, touched, previous=None):
+    """Substitute only evaluated components, without mutating either snapshot."""
+    result = state
+    for action in _actions(state, touched):
+        curves = state.get(action)
+        if not curves or action not in reference:
+            continue
+        _, domain, name = action.split("/", 2)
+        for channel, values in curves.items():
+            if (not isinstance(values, list) or len(values) != 5 or values[2]
+                    or values != reference[action].get(channel)):
+                continue  # Muted, changed or newly keyed.
+            index, _, path = channel.partition(":")
+            try:
+                topic, fields = _animated_field(domain, name, path, state)
+                if topic not in touched:
+                    continue
+                old, new = state[topic], reference[topic]
+                if old is new:
+                    continue
+                if domain == "keys" and old["shape_layout"] != new["shape_layout"]:
+                    continue
+                if fields[0].startswith("constraints") and len(fields) > 1:
+                    if old[fields[0]][fields[1]]["name"] != new[fields[0]][fields[1]]["name"]:
+                        continue
+                if fields[0].startswith("rotation/"):
+                    mode = old[fields[0]][0]
+                    if (mode != new[fields[0]][0]
+                            or scene.rig._ROT.get(mode, "rotation_euler") != path.rsplit(".", 1)[1]):
+                        continue
+                for field in fields:
+                    old, new = old[field], new[field]
+                if isinstance(old, list):
+                    axis = int(index)
+                    fields += (axis,)
+                    old, new = old[axis], new[axis]
+                if old == new or not isinstance(old, (int, float)) or not isinstance(new, (int, float)):
+                    continue
+                if previous is not None:
+                    prior = previous[topic]
+                    for field in fields:
+                        prior = prior[field]
+                    if old != prior:
+                        continue  # The artist explicitly changed this channel.
+            except scene.APPLY_ERRORS:
+                # A renamed, removed or reconfigured owner needs a real diff.
+                continue
+            if result is state:
+                result = state.copy()
+            if result[topic] is state[topic]:
+                result[topic] = state[topic].copy()
+            node, prior = result[topic], state[topic]
+            for field in fields[:-1]:
+                if node[field] is prior[field]:
+                    node[field] = prior[field].copy()
+                node, prior = node[field], prior[field]
+            node[fields[-1]] = new
+    return result
+
+
 def address(value, fingerprint=""):
     ip = ipaddress.IPv4Address(value.strip())
     if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
@@ -250,42 +372,16 @@ class Session:
                 current = self.adapter.capture(self.observed, full=full, topics=motion, rolling=not restoring,
                                                force=force or (frame != self.last_frame and
                                                                any(k.startswith("anim/") for k in self.observed)))
-            # Timeline evaluation isn't a new edit to every animated transform.
-            if frame != self.last_frame:
-                for key in current:
-                    if key.startswith("anim/"):
-                        _, domain, name = key.split("/", 2)
-                        if domain == "keys":
-                            key_mesh = "mesh/" + current.get("object/" + name, {}).get("data", "")
-                            if key_mesh in self.observed and key_mesh in current:
-                                evaluated = {k: v for k, v in current[key_mesh].items()
-                                             if k.startswith("shape_value:") or k == "shape_settings"}
-                                self.observed[key_mesh] = {**self.observed[key_mesh], **evaluated}
-                        for section in (domain.removesuffix("_tree"), "rig" if domain == "object" else ""):
-                            target = section + "/" + name
-                            if target not in current or target not in self.observed:
-                                continue
-                            if section == "object":
-                                # A frame change can coincide with a rename, new modifier
-                                # or an edit on a different axis of the animated object.
-                                old = self.observed[target].copy()
-                                for curve in current[key]:
-                                    index, _, path = curve.partition(":")
-                                    if path.startswith("constraints["):
-                                        path = "constraints"
-                                    if path not in current[target] or path not in old:
-                                        continue
-                                    value = current[target][path]
-                                    if isinstance(value, list) and path != "constraints":
-                                        axes = old[path].copy()
-                                        axes[int(index)] = value[int(index)]
-                                        old[path] = axes
-                                    else:
-                                        old[path] = value
-                                self.observed[target] = old
-                            else:
-                                self.observed[target] = current[target]
-                self.last_frame = frame
+            # Compare unkeyed edits in the room's reference frame. Keep the
+            # actual sampled values for the next local scan, including when a
+            # reconnect coincides with a local playhead change.
+            sampled = current
+            if current is not self.observed and any(k.startswith("anim/") for k in current):
+                changed = {k for k, v in current.items() if self.observed.get(k) is not v}
+                prior = self.observed if frame == self.last_frame else None
+                self.observed = _with_evaluation(self.observed, self.replica.wanted, changed)
+                current = _with_evaluation(current, self.replica.wanted, changed, prior)
+            self.last_frame = frame
             ready = self.unblocked(set(self.deferred), current, now, dragging)
             grouped = {}
             if ready:
@@ -314,7 +410,8 @@ class Session:
                     self.replica.observe(old, new)
                 else:
                     self.replica.observe(self.observed, current)
-                self.observed = current
+            self.observed = sampled
+        before = self.replica.server if self.replica else None
         for msg in messages:
             kind = msg["type"]
             if kind == "welcome":
@@ -396,10 +493,13 @@ class Session:
                     continue
             for k in (topic, skin, detail):
                 recovery.pop(k, None)
-        if touched and self.adapter.apply_motion(self.replica.wanted, touched, self.observed):
-            self.observed = self.adapter.readback(self.replica.wanted, touched, self.observed)
+        # A partial camera, material or pose update may carry values from
+        # another artist's frame. Preserve the local evaluation on readback.
+        applied = _with_evaluation(self.replica.wanted, self.observed, touched, before) if touched else None
+        if touched and self.adapter.apply_motion(applied, touched, self.observed):
+            self.observed = self.adapter.readback(applied, touched, self.observed)
         elif touched:
-            self.adapter.apply(self.replica.wanted, touched, self.observed)
+            self.adapter.apply(applied, touched, self.observed)
             if self.adapter.failures:
                 for key, group in self.cages(touched, self.observed).items():
                     if not group.isdisjoint(self.adapter.failures):
