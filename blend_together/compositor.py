@@ -12,7 +12,7 @@ import bpy
 
 from . import nodegroups, shaders
 
-_TYPES = {"NodeFrame", "NodeReroute", "NodeGroupOutput"}
+_TYPES = {"NodeFrame", "NodeReroute", "NodeGroupInput", "NodeGroupOutput"}
 _TYPES.update("CompositorNode" + suffix for suffix in """
     AlphaOver AntiAliasing Bilateralblur Blur BokehBlur BokehImage BoxMask
     BrightContrast ChannelMatte ChromaMatte ColorBalance ColorCorrection
@@ -87,14 +87,20 @@ def _controls(node):
 
 def _snapshot(tree, scene):
     if (not nodegroups._local(tree) or tree.type != "COMPOSITING" or tree.animation_data
-            or len(tree.nodes) > _MAX_NODES or len(tree.interface.items_tree) > 64
-            or (not tree.is_embedded_data and tree.users - int(tree.use_fake_user) > 1)):
-        raise ValueError("Unavailable, animated, shared or oversized compositor")
+            or len(tree.nodes) > _MAX_NODES or len(tree.interface.items_tree) > 64):
+        raise ValueError("Unavailable, animated or oversized compositor")
+    # The 5.0-5.2 native creation operator can retain a spare user count.
+    # Check actual owners before refusing an otherwise ordinary graph.
+    if (not tree.is_embedded_data and tree.users - int(tree.use_fake_user) > 1
+            and (scene.user_of_id(tree) != 1 or bpy.data.user_map(subset={tree})[tree] != {scene})):
+        raise ValueError("Shared compositor node group")
     for item in tree.interface.items_tree:
-        if item.item_type != "SOCKET" or item.in_out != "OUTPUT" or item.socket_type not in _SOCKETS:
+        if item.item_type != "SOCKET" or item.socket_type not in _SOCKETS:
             raise ValueError("Unsupported compositor interface")
     layout = [nodegroups._layout(tree)[1], {}]
     fields = {}
+    if hasattr(tree, "allow_usage_in_scene_compositor_effect"):
+        fields["allow_effect"] = tree.allow_usage_in_scene_compositor_effect
     for node in tree.nodes:
         kind = node.bl_idname
         if kind not in _TYPES or node.keys() or (kind == "NodeFrame" and node.text):
@@ -129,6 +135,26 @@ def _snapshot(tree, scene):
     return layout, fields
 
 
+def _effect_inputs(effect):
+    # A native 5.3 group can declare its first input as Socket_0 even when
+    # Blender lists the outputs first. Resolve the local ID by position.
+    for i, socket in enumerate(effect.node_group.interface.items_tree):
+        if socket.in_out == "INPUT":
+            entry = getattr(effect.properties.inputs, socket.identifier, None)
+            if entry is None or not hasattr(entry, "value"):
+                raise ValueError("Unsupported effect input")
+            yield "input/" + str(i), entry
+
+
+def _set_effect(effect, flags):
+    effect.enable_for_render = flags["render"]
+    effect.enable_for_preview = flags["preview"]
+    for key, entry in _effect_inputs(effect):
+        shaders._set(entry, "value", flags[key])
+        if shaders._value(entry.value) != flags[key]:
+            raise ValueError("Incompatible compositor effect value")
+
+
 def capture(scene):
     """Return None only for an absent compositor. Never publish a partial graph."""
     graphs = _graphs(scene)
@@ -141,6 +167,8 @@ def capture(scene):
         if effect:
             fields["preview"] = effect.enable_for_preview
             fields["render"] = effect.enable_for_render
+            for key, entry in _effect_inputs(effect):
+                fields[key] = shaders._value(entry.value)
         state.update((f"{i}/{k}", v) for k, v in fields.items())
     _validate(scene, state)
     return state
@@ -177,22 +205,28 @@ def _validate(scene, state):
         if not isinstance(row, list) or len(row) != 3:
             raise ValueError("Invalid compositor layout")
         name, sockets, nodes = row
-        if (not nodegroups._text(name, 255) or bool(name) != stack or name in seen
+        if (not nodegroups._text(name, 63) or bool(name) != stack or name in seen
                 or not isinstance(sockets, list) or len(sockets) > 64 or (legacy and sockets)
                 or not isinstance(nodes, dict)):
             raise ValueError("Incompatible compositor layout")
         seen.add(name)
         if stack and any(type(values.get(k)) is not bool for k in ("preview", "render")):
             raise ValueError("Invalid compositor flags")
-        for socket in sockets:
+        inputs_started = False
+        for i, socket in enumerate(sockets):
             if not isinstance(socket, list) or len(socket) != 4:
                 raise ValueError("Invalid compositor socket")
             label, direction, kind, opts = socket
-            if (not nodegroups._text(label) or direction != "OUTPUT"
+            if (not nodegroups._text(label) or direction not in ("INPUT", "OUTPUT")
+                    or (inputs_started and direction != "INPUT")
                     or not isinstance(kind, str) or kind not in _SOCKETS or not isinstance(opts, dict)
                     or any(k not in nodegroups._OPTIONS or not nodegroups._valid_option(kind, k, v)
                            for k, v in opts.items())):
-                raise ValueError("Invalid compositor output")
+                raise ValueError("Invalid compositor interface")
+            if direction == "INPUT":
+                inputs_started = True
+                if stack and not nodegroups._valid_option(kind, "default_value", values.get(f"input/{i}")):
+                    raise ValueError("Invalid compositor effect value")
         count += len(nodes)
         if count > _MAX_NODES:
             raise ValueError("Too many compositor nodes")
@@ -200,7 +234,7 @@ def _validate(scene, state):
         for key, kind in nodes.items():
             if (not key or not nodegroups._text(key, limit) or not isinstance(kind, str)
                     or kind not in _TYPES or not hasattr(bpy.types, kind)
-                    or (legacy and kind == "NodeGroupOutput")
+                    or (legacy and kind in ("NodeGroupInput", "NodeGroupOutput"))
                     or (not legacy and kind == "CompositorNodeComposite")):
                 raise ValueError("Unsupported compositor node")
             parent = values.get(shaders._prefix(key) + "parent")
@@ -225,6 +259,8 @@ def _validate(scene, state):
 
 def _build(tree, scene, layout, fields):
     sockets, types = layout
+    if hasattr(tree, "allow_usage_in_scene_compositor_effect"):
+        shaders._set(tree, "allow_usage_in_scene_compositor_effect", fields["allow_effect"])
     if nodegroups._layout(tree)[1] != sockets:
         nodegroups._interface(tree, sockets)
     for node in list(tree.nodes):
@@ -273,21 +309,33 @@ def _install(scene, state, graphs):
     pending = []
     probe = None
     try:
+        if legacy or hasattr(scene, "compositor_effects"):
+            probe = bpy.data.scenes.new(".BlendTogether preview")
         for i, (name, *layout) in enumerate(state["layout"]):
             fields = parts[i]
             if name:
-                flags = fields.pop("render"), fields.pop("preview")
+                flags = {k: fields.pop(k) for k in ("render", "preview")}
+                for pos, socket in enumerate(layout[0]):
+                    if socket[1] == "INPUT":
+                        flags[f"input/{pos}"] = fields.pop(f"input/{pos}")
             else:
                 flags = None
             if legacy:
                 # Blender 4.x only permits Render Layers on an embedded tree.
-                probe = bpy.data.scenes.new(".BlendTogether preview")
                 probe.use_nodes = True
                 tree = probe.node_tree
             else:
                 tree = bpy.data.node_groups.new(".BlendTogether preview", "CompositorNodeTree")
             pending.append((tree, name, layout, fields, flags))
             _build(tree, scene, layout, fields)
+            if flags:
+                effect = probe.compositor_effects.new(name)
+                if effect.name != name:
+                    raise ValueError("Incompatible compositor effect name")
+                effect.node_group = tree
+                _set_effect(effect, flags)
+        if probe and not legacy:
+            probe.compositor_effects.clear()
         same = [e.name if e else "" for e, _ in graphs] == [row[0] for row in state["layout"]]
         if legacy:
             scene.use_nodes = True
@@ -307,15 +355,59 @@ def _install(scene, state, graphs):
                 else:
                     scene.compositing_node_group = tree
             if flags:
-                effect.enable_for_render, effect.enable_for_preview = flags
+                _set_effect(effect, flags)
         scene.render.use_compositing = state["render"]
     finally:
         if probe:
             bpy.data.scenes.remove(probe)
-        elif not legacy:
+        if not legacy:
             for tree, *_ in pending:
                 if not tree.users:
                     bpy.data.node_groups.remove(tree)
+
+
+def _edit_values(graphs, before, state):
+    """Keep live drags cheap. Only edit known numeric RNA fields in place.
+
+    All targets are resolved from a complete local snapshot before the
+    first write. Restore the original values if Blender clamps any update.
+    """
+    if not before or not isinstance(state, dict) or before.keys() != state.keys():
+        return False
+    changes = []
+    for key, old in before.items():
+        value = state[key]
+        if old == value:
+            continue
+        index, _, field = key.partition("/")
+        suffix = nodegroups._suffix(field)
+        if suffix not in ("/location", "/width") and not suffix.startswith(("/i/", "/o/")):
+            return False
+        if isinstance(old, str):
+            return False  # Menu changes can replace other sockets.
+        if not _valid(value) or type(value) is not type(old):
+            raise ValueError("Invalid compositor value")
+        if isinstance(old, list) and (len(value) != len(old)
+                or any(type(a) is not type(b) for a, b in zip(old, value))):
+            raise ValueError("Invalid compositor vector")
+        name = field.partition(":")[2][:-len(suffix)]
+        node = graphs[int(index)][1].nodes[name]
+        if suffix in ("/location", "/width"):
+            owner, attr = node, suffix[1:]
+        else:
+            owner = next(s for k, s in _controls(node) if k == suffix[1:])
+            attr = "default_value"
+        changes.append((owner, attr, old, value))
+    try:
+        for owner, attr, old, value in changes:
+            setattr(owner, attr, value)
+            if shaders._value(getattr(owner, attr)) != value:
+                raise ValueError("Compositor value outside local range")
+    except nodegroups._ERRORS:
+        for owner, attr, old, _ in reversed(changes):
+            setattr(owner, attr, old)
+        raise
+    return True
 
 
 def apply(scene, values):
@@ -337,6 +429,7 @@ def apply(scene, values):
     if not graphs and getattr(scene, "node_tree", None):
         _snapshot(scene.node_tree, scene)
     try:
-        _install(scene, values, graphs)
+        if not _edit_values(graphs, before, values):
+            _install(scene, values, graphs)
     except nodegroups._ERRORS as exc:
         raise ValueError(f"Cannot apply compositor: {exc}") from exc

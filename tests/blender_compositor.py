@@ -59,10 +59,33 @@ def reject(target, state):
     assert counts == (len(bpy.data.scenes), len(bpy.data.node_groups))
 
 
+def native_defaults(source, target):
+    """Exercise Blender's own initialization including input socket IDs."""
+    if hasattr(source, "compositor_effects"):
+        bpy.ops.scene.add_compositor_effect()
+        bpy.ops.scene.new_compositor_effect_node_group()
+        effect = source.compositor_effects[0]
+        extra = first(source).interface.new_socket(
+            name="Strength", in_out="INPUT", socket_type="NodeSocketFloat")
+        getattr(effect.properties.inputs, extra.identifier).value = 1.5
+    elif hasattr(source, "compositing_node_group"):
+        bpy.ops.node.new_compositing_node_group()
+        source.compositing_node_group = bpy.data.node_groups[-1]
+    else:
+        source.use_nodes = True
+    transfer(source, target)
+    if hasattr(source, "compositor_effects"):
+        getattr(effect.properties.inputs, extra.identifier).value = 0.125
+        transfer(source, target)
+    compositor.apply(source, None)
+    compositor.apply(target, None)
+
+
 def run():
     source = bpy.context.scene
     target = bpy.data.scenes.new("Peer")
     assert transfer(source, target) is None
+    native_defaults(source, target)
     tree, output = create(source)
     nodes = tree.nodes
     render = nodes.new("CompositorNodeRLayers")
@@ -117,6 +140,14 @@ def run():
     assert selected.select and other.nodes.active == selected
     assert exposure.inputs["Exposure"].default_value == -0.75
     assert adjust.inputs["Contrast"].default_value == 0.5
+    exposure.location.x += 8
+    exposure.width = 185
+    moved = transfer(source, target)
+    assert selected.as_pointer() == pointer
+    invalid = wire(moved)
+    invalid[next(k for k in invalid if k.endswith("/i/Exposure"))] = -1.5
+    invalid[next(k for k in invalid if k.endswith("/width"))] = -900.0
+    reject(target, invalid)
 
     # Removal, renaming, socket rewiring and render state.
     nodes.remove(blur)
