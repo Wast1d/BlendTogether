@@ -7,7 +7,7 @@ import bpy
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from blend_together import mesh, scene, sculpt
+from blend_together import layerwire, mesh, scene, sculpt, sync
 
 
 def flood(obj):
@@ -42,6 +42,64 @@ def test_dynamic():
     assert mesh.capture(replica) == after[key]
     print("Dyntopo checkpoint", len(replica.vertices), "vertices", flush=True)
     bpy.ops.object.mode_set(mode="OBJECT")
+
+
+def test_sculpt_races():
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=45, y_subdivisions=45)
+    data = bpy.context.object.data
+    topic = "mesh/" + data.name
+    base = mesh.capture(data)
+    key = "a:.sculpt_mask"
+    counts = base["topology"]["counts"]
+
+    def mask(updates):
+        values = np.zeros(counts[0], "<f4")
+        for index, value in updates.items():
+            values[index] = value
+        return {**base, key: ["POINT", "FLOAT", mesh._pack(values)]}
+
+    def resume(old, ours, theirs, expected, conflict=False):
+        def welcome(snapshot, revision):
+            wire = layerwire.flatten(snapshot, layerwire.layers(snapshot), mesh)
+            return dict(client="artist", revision=revision, state={topic: wire})
+
+        client = sync.Replica(welcome(old, 1), mesh)
+        client.observe({topic: old}, {topic: ours})
+        assert client.outgoing()
+        client.resume(welcome(theirs, 2))
+        assert client.wanted[topic] == expected
+        assert client.conflicts == ({topic} if conflict else set())
+        assert client.recovery == ({topic: ours} if conflict else {})
+        mesh.apply(data, expected)
+        assert mesh.capture(data) == expected
+
+    a, b = mask({0: 0.125}), mask({2000: 0.375})
+    both = mask({0: 0.125, 2000: 0.375})
+    for left, right in ((a, b), (b, a)):
+        resume(base, left, right, both)
+        resume(left, base, both, right)
+        resume(left, both, base, right)
+    resume(base, a, mask({0: 0.5}), mask({0: 0.5}), True)
+    resume(a, mask({0: 0.5}), base, base, True)
+    resume(a, base, mask({0: 0.5}), mask({0: 0.5}), True)
+
+    def sets(*ids):
+        values = np.ones(counts[2], "<i4")
+        values[:len(ids)] = ids
+        return ["FACE", "INT", mesh._pack(values)]
+
+    # Both sides allocate 3 and 4, while 2 already exists. The new 4
+    # overlaps and keeps its ID. Only the disjoint 3 needs a new number.
+    name = "a:.sculpt_face_set"
+    old = sets(2)
+    left, right = sets(2, 3, 1, 4), sets(2, 1, 3, 4, 2)
+    result = mesh.merge_attribute(name, old, left, right, counts)
+    assert result == (sets(2, 5, 3, 4, 2), False)
+    assert mesh.merge_attribute(name, old, left, None, counts) == (None, True)
+    assert mesh.merge_attribute(name, None, sets(0, 3), right, counts) == (right, True)
+    high = sets(2, 1, 3, 2147483646)
+    assert mesh.merge_attribute(name, old, left, high, counts) == (high, True)
+    print("Sculpt layer reconnect, clear, conflict recovery and face set ID races passed")
 
 
 def test_multires():
@@ -88,3 +146,4 @@ def test_multires():
 if __name__ == "__main__":
     test_dynamic()
     test_multires()
+    test_sculpt_races()

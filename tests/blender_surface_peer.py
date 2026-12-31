@@ -10,7 +10,51 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_advanced as peer
 from blender_sculpt import flood
-from blend_together import sculpt, register, unregister, ui
+from peer_race import race
+from blend_together import mesh, sculpt, register, unregister, ui
+
+
+def mask_race(session, sphere):
+    bpy.ops.ed.undo_push(message="First sculpt layer")
+    bpy.ops.object.mode_set(mode="SCULPT")
+    data = sphere.data
+    topic = "mesh/" + data.name
+    assert ".sculpt_mask" not in data.attributes and ".sculpt_face_set" not in data.attributes
+    index = min if peer.host else max
+    corner = index(range(len(data.vertices)), key=lambda i: sum(data.vertices[i].co))
+    area = next(a for a in bpy.context.screen.areas if a.type == "VIEW_3D")
+    region = next(r for r in area.regions if r.type == "WINDOW")
+
+    def paint():
+        data.vertex_paint_mask_ensure()
+        data.attributes[".sculpt_mask"].data[corner].value = 1.0
+        data.update()
+        with bpy.context.temp_override(area=area, region=region):
+            assert bpy.ops.sculpt.face_sets_create(mode="MASKED") == {"FINISHED"}
+
+    race("first-mask", paint)
+    assert sphere.mode == "SCULPT" and mesh.capture(data) == session.replica.server[topic]
+    assert sum(v.value for v in data.attributes[".sculpt_mask"].data) == 2.0
+    values = [f.value for f in data.attributes[".sculpt_face_set"].data]
+    assert set(values) == {1, 2, 3}, values
+
+    def clear_or_paint():
+        if peer.host:
+            with bpy.context.temp_override(area=area, region=region):
+                assert bpy.ops.paint.mask_flood_fill(mode="VALUE", value=0.0) == {"FINISHED"}
+            assert ".sculpt_mask" not in data.attributes
+        else:
+            layer = data.attributes[".sculpt_mask"]
+            next(v for v in layer.data if v.value == 0.0).value = 0.375
+            data.update()
+
+    race("clear-mask", clear_or_paint)
+    assert sphere.mode == "SCULPT" and mesh.capture(data) == session.replica.server[topic]
+    assert sum(v.value for v in data.attributes[".sculpt_mask"].data) == 0.375
+    assert [f.value for f in data.attributes[".sculpt_face_set"].data] == values
+    bpy.ops.object.mode_set(mode="OBJECT")
+    assert mesh.capture(data) == session.replica.server[topic]
+    print(peer.role, "Concurrent first sculpt masks and distinct face sets passed", flush=True)
 
 
 def run():
@@ -24,7 +68,9 @@ def run():
     peer.until("initial state", lambda: session.replica and session.replica.revision >= 1)
     if peer.host:
         peer.signal("ready")
-        peer.until("other artist", lambda: len(session.peers) == 2)
+    peer.until("other artist", lambda: len(session.peers) == 2)
+    mask_race(session, sphere)
+    if peer.host:
         flood(sphere)
         session.process([], 0)
         assert session.adapter.pending_sculpts and not session.replica.waiting
@@ -45,6 +91,9 @@ def run():
     else:
         peer.until("Dyntopo", lambda: len(sphere.data.vertices) > 42)
         assert len(sphere.data.polygons) > 80
+        assert mesh.capture(sphere.data) == session.replica.server["mesh/" + sphere.data.name]
+        assert any(v.value > 0.0 for v in sphere.data.attributes[".sculpt_mask"].data)
+        assert {f.value for f in sphere.data.attributes[".sculpt_face_set"].data} == {1, 2, 3}
         peer.signal("received")
         peer.until("Multires", lambda: sculpt.modifier(cube) and sculpt.modifier(cube).total_levels == 2)
         coords = sculpt._coords(cube)

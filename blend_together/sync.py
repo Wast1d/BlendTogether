@@ -215,9 +215,13 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
                     merged[key] = drawing
                     continue
             if (topic.startswith("mesh/") and key.startswith("a:") and geometry is not None
-                    and all(isinstance(v, list) for v in (original, ours, theirs))):
-                merged[key], collision = geometry.merge_attribute(
-                    key, original, ours, theirs, base["topology"]["counts"])
+                    and all(isinstance(v, list) or v is MISSING for v in (original, ours, theirs))):
+                layers = [None if v is MISSING else v for v in (original, ours, theirs)]
+                value, collision = geometry.merge_attribute(key, *layers, base["topology"]["counts"])
+                if value is None:
+                    merged.pop(key, None)
+                else:
+                    merged[key] = value
                 if collision:
                     conflicts.add(topic)
                 continue

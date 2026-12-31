@@ -182,25 +182,63 @@ def _merge_components(a, b, c, local, remote):
     return _pack(result), conflict
 
 
+def _distinct_face_sets(old, ours, theirs, packed):
+    # Blender allocates a new set after the last ID. Two artists may create
+    # the same number on opposite sides. Preserve existing IDs, and preserve
+    # common paint when a new set actually overlaps on the two branches.
+    last = max(1, int(old.max(initial=1)))
+    if ours.max(initial=1) <= last or theirs.max(initial=1) <= last:
+        return ours, packed
+    indices = np.flatnonzero(ours > last)
+    ids = ours[indices]
+    common = np.intersect1d(ids, theirs[theirs > last])
+    separate = np.setdiff1d(common, ids[theirs[indices] == ids])
+    if not len(separate):
+        return ours, packed
+    maximum = max(int(ours.max()), int(theirs.max()))
+    if maximum + len(separate) >= np.iinfo("<i4").max:
+        return None, None  # Cannot reserve a new ID and a safe next one for Blender.
+    renamed = ours.copy()
+    affected = indices[np.isin(ids, separate)]
+    renamed[affected] = maximum + 1 + np.searchsorted(separate, ours[affected])
+    return renamed, _pack(renamed)
+
+
 def merge_attribute(key, base, local, remote, counts):
     """Merge a supported attribute on unchanged topology, including UV and color channels."""
-    _topology_bytes(counts)
+    topology_bytes = _topology_bytes(counts)
     layers = (base, local, remote)
-    if (not key.startswith("a:") or any(not isinstance(v, list) or len(v) != 3 or
-            not all(isinstance(s, str) for s in v) for v in layers)):
+    present = [v for v in layers if v is not None]
+    if (not key.startswith("a:") or not present or
+            any(not isinstance(v, list) or len(v) != 3 or
+                not all(isinstance(s, str) for s in v) for v in present)):
         raise ValueError("Invalid mesh layer")
-    if not base[:2] == local[:2] == remote[:2]:
-        return remote, True
     name = key[2:]
-    domain, kind = base[:2]
+    # A missing mask means unmasked, including after Blender's clear mask
+    # operator removes the attribute. Native first face sets start from ID 1.
+    first_sets = name == ".sculpt_face_set" and base is None and len(present) == 2
+    if len(present) != 3 and name != ".sculpt_mask" and not first_sets:
+        return remote, True
+    if any(v[:2] != present[0][:2] for v in present[1:]):
+        return remote, True
+    domain, kind = present[0][:2]
     if not _supported(name, domain, kind):
         raise ValueError("Unsupported mesh layer")
     _, dtype, count, nbytes = _attr_layout(counts, domain, kind)
-    if _topology_bytes(counts) + 12 * counts[0] + nbytes > _MAX_BYTES:
+    if topology_bytes + 12 * counts[0] + nbytes > _MAX_BYTES:
         raise ValueError("Mesh attributes exceed transfer limits")
-    a, b, c = (_decode_attribute(name, v[2], dtype, count, nbytes) for v in layers)
-    blob, conflict = _merge_components(a, b, c, local[2], remote[2])
-    return [domain, kind, blob], conflict
+    default = 1 if first_sets else 0
+    a, b, c = (_decode_attribute(name, v[2], dtype, count, nbytes) if v is not None else
+               np.broadcast_to(np.array(default, dtype), (count,)) for v in layers)
+    ours, theirs = local and local[2], remote and remote[2]
+    if name == ".sculpt_face_set":
+        if first_sets and (b.min(initial=1) < 1 or c.min(initial=1) < 1):
+            return remote, True
+        b, ours = _distinct_face_sets(a, b, c, ours)
+        if b is None:
+            return remote, True
+    blob, conflict = _merge_components(a, b, c, ours, theirs)
+    return ([domain, kind, blob] if blob is not None else None), conflict
 
 
 def _owners(mesh, owner_index=None):
