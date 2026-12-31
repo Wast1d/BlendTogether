@@ -481,8 +481,12 @@ class Scene:
 
     def capture(self, previous, full=False, force=False, topics=(), *, rolling=False):
         now = time.monotonic()
+        active = bpy.context.active_object if self.pending_sculpts else None
+        stable_sculpt = (active and active.type == "MESH"
+                         and active.use_dynamic_topology_sculpting
+                         and self.pending_sculpts == {active.data.name})
         if (previous and not full and not force and not self.rescan
-                and not self.pending_sculpts and now < self.next_audit):
+                and (not self.pending_sculpts or stable_sculpt) and now < self.next_audit):
             if not self.refresh and not self.dirty:
                 return self.motion(previous, topics)
             # Avoid walking every material, collection and modifier on each
@@ -524,7 +528,7 @@ class Scene:
         for obj in bpy.data.objects:
             if obj.type == "MESH":
                 owners.setdefault(obj.data.session_uid, []).append(obj)
-        editing = set()
+        editing, sculpting = set(), set()
         result, materials, groups, objects = {}, {}, {}, {}
         old_warnings = self.warnings.copy()
         self.warnings.clear()
@@ -609,8 +613,14 @@ class Scene:
                         if part in previous:
                             result[part] = previous[part]
                     if obj.use_dynamic_topology_sculpting:
-                        self.pending_sculpts.add(data.name)
-                        self.warnings[topic] = "Publish Dyntopo to send this sculpt"
+                        sculpting.add(data.name)
+                        try:
+                            if "skin/" + name in previous or "multires/" + name in previous:
+                                raise ValueError("Publish Dyntopo to update the protected mesh")
+                            result[topic] = sculpt.capture_dynamic(obj, previous.get(topic))
+                            result[slots] = {"names": [m.name if m else "" for m in data.materials]}
+                        except (ValueError, RuntimeError, TypeError, AttributeError) as exc:
+                            self.warnings[topic] = str(exc)
                         continue
                     editing.add(data.name)
                     if data.name not in self.edit_meshes and sculpt.modifier(obj):
@@ -630,7 +640,6 @@ class Scene:
                     self.dirty.add(data.name)
                 if data.name in self.pending_sculpts:
                     self.dirty.add(data.name)
-                    self.pending_sculpts.discard(data.name)
                 result[slots] = {"names": [m.name if m else "" for m in data.materials]}
                 if ((rolling or not full) and topic in previous and data.name not in self.dirty
                         and obj.mode != "SCULPT" and not (force and data.shape_keys)):
@@ -661,6 +670,7 @@ class Scene:
         if not editing:
             self.edit_buffer.clear()
         self.edit_meshes = editing
+        self.pending_sculpts = sculpting
         self.edit_owners = {ob.data.name: key for key, ob in objects.items()
                             if ob.type == "MESH" and ob.data.name in editing}
         self.capture_extras(result, previous, objects, materials, groups, full)

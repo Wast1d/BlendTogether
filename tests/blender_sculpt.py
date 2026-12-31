@@ -16,9 +16,13 @@ def flood(obj):
     bpy.ops.object.mode_set(mode="SCULPT")
     assert bpy.ops.sculpt.dynamic_topology_toggle() == {"FINISHED"}
     assert obj.use_dynamic_topology_sculpting
+    refine(7)
+
+
+def refine(resolution):
     context = bpy.context
     context.tool_settings.sculpt.detail_type_method = "CONSTANT"
-    context.tool_settings.sculpt.constant_detail_resolution = 7
+    context.tool_settings.sculpt.constant_detail_resolution = resolution
     area = next(a for a in context.screen.areas if a.type == "VIEW_3D")
     region = next(r for r in area.regions if r.type == "WINDOW")
     with context.temp_override(area=area, region=region):
@@ -33,12 +37,47 @@ def test_dynamic():
     key = "mesh/" + obj.data.name
     before = adapter.capture({}, full=True)
     flood(obj)
+    # A busy operator, unsupported layout or failed native flush must keep
+    # the last complete outgoing state until the sculptor can retry.
+    from unittest.mock import patch
+    with patch.object(sculpt, "capture_dynamic", side_effect=RuntimeError("busy")):
+        blocked = adapter.capture(before, full=True)
+        assert blocked[key] == before[key] and adapter.warnings[key] == "busy"
+    protected = before | {"skin/" + obj.name: {"groups": ["Skin"]}}
+    with patch.object(sculpt, "capture_dynamic") as sample:
+        assert adapter.capture(protected, full=True)[key] == before[key] and not sample.called
     pending = adapter.capture(before, full=True)
-    assert pending[key] == before[key] and key in adapter.warnings
+    assert obj.mode == "SCULPT" and obj.use_dynamic_topology_sculpting
+    assert pending[key] != before[key] and key not in adapter.warnings, adapter.warnings
+    assert pending[key]["topology"]["counts"][0] > 42
+    mesh.apply(replica, pending[key], before[key])
+    assert mesh.capture(replica) == pending[key]
+    for _ in range(3):
+        assert adapter.capture(pending, full=True)[key] == pending[key]
+    adapter.next_audit = float("inf")
+    with patch.object(sculpt, "capture_dynamic", wraps=sculpt.capture_dynamic) as sample:
+        assert adapter.capture(pending, rolling=True)[key] == pending[key] and not sample.called
+    try:
+        mesh.apply(obj.data, before[key], pending[key])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Incoming geometry reached active Dyntopo")
+    refine(11)
+    second = adapter.capture(pending, full=True)
+    assert obj.mode == "SCULPT" and obj.use_dynamic_topology_sculpting
+    assert second[key]["topology"]["counts"][0] > pending[key]["topology"]["counts"][0]
+    mesh.apply(replica, second[key], pending[key])
+    assert mesh.capture(replica) == second[key]
+    pending = second
     sculpt.finish_dyntopo(obj)
     after = adapter.capture(pending)
+    assert not adapter.pending_sculpts and key not in adapter.warnings
     assert len(obj.data.vertices) > 42 and after[key] != before[key]
-    mesh.apply(replica, after[key], before[key])
+    # Blender 4.x can reorder vertices on exit. Validate the actual shape
+    # before applying the final native vertex order.
+    assert sorted(tuple(v.co) for v in obj.data.vertices) == sorted(tuple(v.co) for v in replica.vertices)
+    mesh.apply(replica, after[key], pending[key])
     assert mesh.capture(replica) == after[key]
     print("Dyntopo checkpoint", len(replica.vertices), "vertices", flush=True)
     bpy.ops.object.mode_set(mode="OBJECT")

@@ -9,7 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_advanced as peer
-from blender_sculpt import flood
+from blender_sculpt import flood, refine
 from peer_race import race
 from blend_together import mesh, sculpt, register, unregister, ui
 
@@ -72,12 +72,18 @@ def run():
     mask_race(session, sphere)
     if peer.host:
         flood(sphere)
-        session.process([], 0)
-        assert session.adapter.pending_sculpts and not session.replica.waiting
+        peer.wait("received")
+        assert sphere.mode == "SCULPT" and sphere.use_dynamic_topology_sculpting
+        assert session.adapter.pending_sculpts
+        first = len(sphere.data.vertices)
+        refine(11)
+        peer.wait("refined")
+        assert len(sphere.data.vertices) > first
+        assert sphere.mode == "SCULPT" and sphere.use_dynamic_topology_sculpting
+        print("Two live Dyntopo refinements without leaving Sculpt Mode passed", flush=True)
         assert bpy.ops.blend_together.publish_sculpt() == {"FINISHED"}
         bpy.ops.object.mode_set(mode="OBJECT")
         assert len(sphere.data.vertices) > 42
-        peer.wait("received")
         bpy.context.view_layer.objects.active = cube
         mod = cube.modifiers.new("Detail", "MULTIRES")
         for _ in range(2):
@@ -94,7 +100,13 @@ def run():
         assert mesh.capture(sphere.data) == session.replica.server["mesh/" + sphere.data.name]
         assert any(v.value > 0.0 for v in sphere.data.attributes[".sculpt_mask"].data)
         assert {f.value for f in sphere.data.attributes[".sculpt_face_set"].data} == {1, 2, 3}
+        first = len(sphere.data.vertices)
         peer.signal("received")
+        peer.until("Dyntopo again", lambda: len(sphere.data.vertices) > first)
+        assert mesh.capture(sphere.data) == session.replica.server["mesh/" + sphere.data.name]
+        assert any(v.value > 0.0 for v in sphere.data.attributes[".sculpt_mask"].data)
+        assert {f.value for f in sphere.data.attributes[".sculpt_face_set"].data} == {1, 2, 3}
+        peer.signal("refined")
         peer.until("Multires", lambda: sculpt.modifier(cube) and sculpt.modifier(cube).total_levels == 2)
         coords = sculpt._coords(cube)
         assert len(coords) == 98 and np.isclose(coords[0, 0], 0.625, atol=1e-5)

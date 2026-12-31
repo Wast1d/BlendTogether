@@ -16,6 +16,32 @@ OPTIONS = ("uv_smooth", "quality", "boundary_smooth", "use_creases", "use_custom
 LEVELS = ("levels", "render_levels", "sculpt_levels")
 
 
+def capture_dynamic(obj, previous):
+    """Flush a finished stroke without toggling Dyntopo or leaving Sculpt Mode."""
+    if (obj != bpy.context.active_object or obj.mode != "SCULPT"
+            or not obj.use_dynamic_topology_sculpting):
+        raise ValueError("Select the active Dyntopo sculpt")
+    data = obj.data
+    if (obj.library or obj.override_library or not obj.is_editable or data.shape_keys
+            or data.users - int(data.use_fake_user) != 1 or obj.vertex_groups
+            or any(m.type in {"ARMATURE", "MULTIRES"} for m in obj.modifiers)):
+        raise ValueError("Publish Dyntopo to send a protected mesh")
+    # flush_edits is a global Blender operation. Never force it while the
+    # user has another editor open, a stroke in progress or a render running.
+    observer = {"BLEND_TOGETHER_OT_observe_pointer", "blend_together.observe_pointer"}
+    if (bpy.app.is_job_running("RENDER")
+            or any(op.bl_idname not in observer for w in bpy.context.window_manager.windows
+                   for op in w.modal_operators)
+            or any(other != obj and other.mode != "OBJECT" for other in bpy.data.objects)
+            or not bpy.ops.ed.flush_edits.poll()):
+        raise ValueError("Waiting for other Blender edits before sampling Dyntopo")
+    if "FINISHED" not in bpy.ops.ed.flush_edits() or not obj.use_dynamic_topology_sculpting:
+        raise ValueError("Cannot sample Dyntopo safely")
+    # Only this read is allowed on the active sculpt. Keep the usual owner
+    # guard for imports, which must wait until the sculptor leaves Dyntopo.
+    return mesh.capture(data, previous, owner_index={})
+
+
 def finish_dyntopo(obj):
     """Flush the live sculpt BMesh to the base mesh without leaving Sculpt Mode."""
     if obj != bpy.context.active_object or obj.mode != "SCULPT" or not obj.use_dynamic_topology_sculpting:
