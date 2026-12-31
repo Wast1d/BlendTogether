@@ -233,7 +233,8 @@ class Scene:
                 geometry = "mesh/" + obj.data.name
                 structural = previous.get(geometry, {}).get("topology") != result.get(geometry, {}).get("topology")
                 if obj.use_dynamic_topology_sculpting or geometry in self.warnings or geometry not in result:
-                    keep(key)
+                    if key not in result:
+                        keep(key)
                     keep(detail)
                     continue
                 if obj.data.is_editmode:
@@ -479,6 +480,26 @@ class Scene:
         bpy.context.view_layer.update()
         return True
 
+    @staticmethod
+    def _read_dynamic(obj, name, previous):
+        topic = "mesh/" + obj.data.name
+        skin = "skin/" + name
+        groups = sorted(obj.vertex_groups.keys())
+        if ("multires/" + name in previous or skin in previous and (
+                previous[skin].get("groups") != groups or previous[skin].get("modifiers"))):
+            raise ValueError("Publish Dyntopo to update the protected mesh")
+        # Adaptive refinement can renumber every vertex. Never combine
+        # the new geometry with pre-stroke weights.
+        snapshot = sculpt.capture_dynamic(obj, previous.get(topic))
+        result = {topic: snapshot}
+        if groups:
+            weights = rig.capture_skin(obj)
+            if (not weights or weights["groups"] != groups or
+                    weights["layout"] != sculpt._signature(snapshot["topology"])):
+                raise ValueError("Waiting for matching Dyntopo vertex groups")
+            result[skin] = weights
+        return result
+
     def capture(self, previous, full=False, force=False, topics=(), *, rolling=False):
         now = time.monotonic()
         active = bpy.context.active_object if self.pending_sculpts else None
@@ -615,11 +636,9 @@ class Scene:
                     if obj.use_dynamic_topology_sculpting:
                         sculpting.add(data.name)
                         try:
-                            if "skin/" + name in previous or "multires/" + name in previous:
-                                raise ValueError("Publish Dyntopo to update the protected mesh")
-                            result[topic] = sculpt.capture_dynamic(obj, previous.get(topic))
+                            result.update(self._read_dynamic(obj, name, previous))
                             result[slots] = {"names": [m.name if m else "" for m in data.materials]}
-                        except (ValueError, RuntimeError, TypeError, AttributeError) as exc:
+                        except APPLY_ERRORS as exc:
                             self.warnings[topic] = str(exc)
                         continue
                     editing.add(data.name)

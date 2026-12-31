@@ -83,6 +83,53 @@ def test_dynamic():
     bpy.ops.object.mode_set(mode="OBJECT")
 
 
+def weighted_dynamic():
+    from unittest.mock import patch
+    from blend_together import rig
+
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2)
+    obj = bpy.context.object
+    obj.vertex_groups.new(name="Solid").add(list(range(42)), 0.375, "REPLACE")
+    obj.vertex_groups.new(name="Side").add([v.index for v in obj.data.vertices if v.co.x > 0],
+                                           0.5, "REPLACE")
+    obj.vertex_groups["Solid"].lock_weight = True
+    adapter = scene.Scene(bpy.context.scene)
+    geometry, skin = "mesh/" + obj.data.name, "skin/" + obj.name
+    base = adapter.capture({}, full=True)
+    flood(obj)
+    # Index-based hooks cannot follow a remeshed vertex by identity.
+    hook = obj.modifiers.new("Pinned", "HOOK")
+    hook.show_viewport = False
+    hook.vertex_indices_set([0])
+    try:
+        protected = adapter.capture(base, full=True)
+        assert protected[skin] == base[skin] and protected[geometry] == base[geometry]
+        assert geometry in adapter.warnings
+    finally:
+        obj.modifiers.remove(hook)
+    for resolution in (7, 11, 6):
+        if resolution != 7:
+            refine(resolution)
+        for failure in ({"side_effect": ValueError("unavailable")}, {"return_value": base[skin]}):
+            with patch.object(rig, "capture_skin", **failure):
+                blocked = adapter.capture(base, full=True)
+            assert blocked[skin] == base[skin] and blocked[geometry] == base[geometry]
+            assert geometry in adapter.warnings
+        current = adapter.capture(base, full=True)
+        assert current[geometry] != base[geometry] and geometry not in adapter.warnings, adapter.warnings
+        assert obj.mode == "SCULPT" and obj.use_dynamic_topology_sculpting
+        assert current[skin] == rig.capture_skin(obj)
+        assert current[skin]["layout"][0] == current[geometry]["topology"]["counts"]
+        assert current[skin]["group/Solid"][:2] == [True, len(obj.data.vertices)]
+        assert 0 < current[skin]["group/Side"][1] < len(obj.data.vertices)
+        base = current
+    sculpt.finish_dyntopo(obj)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    final = adapter.capture(base, full=True)
+    assert final[skin] == rig.capture_skin(obj) and final[geometry] == mesh.capture(obj.data)
+    print("Atomic weighted Dyntopo retry, refinement and decimation passed")
+
+
 def test_sculpt_races():
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=45, y_subdivisions=45)
     data = bpy.context.object.data
@@ -184,5 +231,6 @@ def test_multires():
 
 if __name__ == "__main__":
     test_dynamic()
+    weighted_dynamic()
     test_multires()
     test_sculpt_races()

@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_advanced as peer
 from blender_sculpt import flood, refine
 from peer_race import race
-from blend_together import mesh, sculpt, register, unregister, ui
+from blend_together import mesh, rig, sculpt, register, unregister, ui
 
 
 def mask_race(session, sphere):
@@ -61,6 +61,10 @@ def run():
     bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2)
     sphere = bpy.context.object
     cube = bpy.data.objects["Cube"]
+    sphere.vertex_groups.new(name="Solid").add(list(range(42)), 0.375, "REPLACE")
+    sphere.vertex_groups["Solid"].lock_weight = True
+    sphere.vertex_groups.new(name="Side").add([v.index for v in sphere.data.vertices if v.co.x > 0],
+                                              0.5, "REPLACE")
     if not peer.host:
         peer.wait("ready", False)
     session = peer.Session("127.0.0.1", int(peer.port), peer.role, peer.token, peer.host, 0.09)
@@ -70,6 +74,16 @@ def run():
         peer.signal("ready")
     peer.until("other artist", lambda: len(session.peers) == 2)
     mask_race(session, sphere)
+    def check_weights():
+        skin = session.replica.server["skin/" + sphere.name]
+        assert skin == rig.capture_skin(sphere)
+        count = len(sphere.data.vertices)
+        assert skin["group/Solid"][:2] == [True, count]
+        assert 0 < skin["group/Side"][1] < count
+        index = sphere.vertex_groups["Solid"].index
+        assert all(any(g.group == index and g.weight == 0.375 for g in v.groups)
+                   for v in sphere.data.vertices)
+
     if peer.host:
         flood(sphere)
         peer.wait("received")
@@ -100,12 +114,14 @@ def run():
         assert mesh.capture(sphere.data) == session.replica.server["mesh/" + sphere.data.name]
         assert any(v.value > 0.0 for v in sphere.data.attributes[".sculpt_mask"].data)
         assert {f.value for f in sphere.data.attributes[".sculpt_face_set"].data} == {1, 2, 3}
+        check_weights()
         first = len(sphere.data.vertices)
         peer.signal("received")
         peer.until("Dyntopo again", lambda: len(sphere.data.vertices) > first)
         assert mesh.capture(sphere.data) == session.replica.server["mesh/" + sphere.data.name]
         assert any(v.value > 0.0 for v in sphere.data.attributes[".sculpt_mask"].data)
         assert {f.value for f in sphere.data.attributes[".sculpt_face_set"].data} == {1, 2, 3}
+        check_weights()
         peer.signal("refined")
         peer.until("Multires", lambda: sculpt.modifier(cube) and sculpt.modifier(cube).total_levels == 2)
         coords = sculpt._coords(cube)
@@ -115,6 +131,8 @@ def run():
         session.adapter.refresh.add("multires/Cube")
         peer.signal("surface")
         peer.wait("ok")
+    check_weights()
+    print(peer.role, "Live Dyntopo weights, locking and final native ordering passed", flush=True)
     assert not session.adapter.failures
     peer.signal("ok")
     peer.wait("ok", False)

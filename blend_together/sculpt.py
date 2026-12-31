@@ -23,8 +23,9 @@ def capture_dynamic(obj, previous):
         raise ValueError("Select the active Dyntopo sculpt")
     data = obj.data
     if (obj.library or obj.override_library or not obj.is_editable or data.shape_keys
-            or data.users - int(data.use_fake_user) != 1 or obj.vertex_groups
-            or any(m.type in {"ARMATURE", "MULTIRES"} for m in obj.modifiers)):
+            or data.users - int(data.use_fake_user) != 1
+            or any(m.type in {"ARMATURE", "MULTIRES"}
+                   or (m.type == "HOOK" and len(m.vertex_indices)) for m in obj.modifiers)):
         raise ValueError("Publish Dyntopo to send a protected mesh")
     # flush_edits is a global Blender operation. Never force it while the
     # user has another editor open, a stroke in progress or a render running.
