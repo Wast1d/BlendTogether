@@ -12,7 +12,7 @@ import bpy
 
 from . import nodegroups, shaders
 
-_TYPES = {"NodeFrame", "NodeReroute", "NodeGroupInput", "NodeGroupOutput"}
+_TYPES = {"NodeFrame", "NodeReroute", "NodeGroupInput", "NodeGroupOutput", "CompositorNodeGroup"}
 _TYPES.update("CompositorNode" + suffix for suffix in """
     AlphaOver AntiAliasing Bilateralblur Blur BokehBlur BokehImage BoxMask
     BrightContrast ChannelMatte ChromaMatte ColorBalance ColorCorrection
@@ -39,6 +39,8 @@ _COMMON = "label location width hide mute use_custom_color color show_options sh
 # UI shortcuts are editor-local. White points are derived from temperature/tint.
 _SKIP = {"ui_shortcut", "input_whitepoint", "output_whitepoint"}
 _PROPS = {}
+_MAX_GROUPS = 32
+_MAX_DEPTH = 8
 _MAX_NODES = 512
 _MAX_FIELDS = 65536
 
@@ -71,10 +73,26 @@ def _graphs(scene):
     return [(None, scene.node_tree)] if scene.use_nodes and scene.node_tree else []
 
 
+def _walk(root):
+    """Number private child trees in breadth-first order, independent of RNA order."""
+    pending = [(None, None, root, 0)]
+    visited = set()
+    for i, (parent, name, tree, depth) in enumerate(pending):
+        if not tree or tree in visited or depth > _MAX_DEPTH:
+            raise ValueError("Missing, shared or deeply nested compositor group")
+        visited.add(tree)
+        yield parent, name, tree
+        for node in sorted((n for n in tree.nodes if n.bl_idname == "CompositorNodeGroup"),
+                           key=lambda n: n.name):
+            if len(pending) > _MAX_GROUPS:
+                raise ValueError("Too many compositor groups")
+            pending.append((i, node.name, node.node_tree, depth + 1))
+
+
 def images(scene):
     """Image dependencies of a successfully captured graph, keyed for textures."""
     return {node.image.name: node.image
-            for _, tree in _graphs(scene) if tree
+            for _, root in _graphs(scene) if root for _, _, tree in _walk(root)
             for node in tree.nodes
             if node.bl_idname == "CompositorNodeImage" and node.image and not node.image.library}
 
@@ -93,7 +111,27 @@ def _controls(node):
             yield direction + shaders._sid(socket), socket
 
 
-def _snapshot(tree, scene):
+def _snapshot(root, scene):
+    # Keep one structural field for the whole graph. Per-socket keys remain
+    # independent across groups even if the same node name occurs twice.
+    layout, fields = _snapshot_tree(root, scene)
+    if "CompositorNodeGroup" not in layout[1].values():
+        return layout, fields
+    trees = _walk(root)
+    next(trees)
+    children = []
+    for i, (parent, name, tree) in enumerate(trees, 1):
+        if tree.users - int(tree.use_fake_user) > 1:
+            raise ValueError("Shared nested compositor group")
+        child, controls = _snapshot_tree(tree, scene)
+        children.append([parent, name, *child])
+        fields.update((f"g{i}/{k}", v) for k, v in controls.items())
+    if children:
+        layout.append(children)
+    return layout, fields
+
+
+def _snapshot_tree(tree, scene):
     if (not nodegroups._local(tree) or tree.type != "COMPOSITING" or tree.animation_data
             or len(tree.nodes) > _MAX_NODES or len(tree.interface.items_tree) > 64):
         raise ValueError("Unavailable, animated or oversized compositor")
@@ -220,6 +258,49 @@ def _valid(value, depth=0):
             or (type(value) in (float, int) and abs(value) <= 3.403e38))
 
 
+def _split(layout, fields):
+    """Reject missing children, duplicate bindings and non-canonical paths."""
+    sockets, nodes, *extra = layout
+    children = extra[0] if extra else []
+    if (not isinstance(children, list) or len(children) > _MAX_GROUPS
+            or (extra and not children)):
+        raise ValueError("Invalid nested compositor layout")
+    rows = [(None, None, sockets, nodes)]
+    if not children:
+        if not isinstance(nodes, dict) or "CompositorNodeGroup" in nodes.values():
+            raise ValueError("Invalid compositor nodes or missing nested group")
+        return rows, [fields]
+    depths = [0]
+    for child in children:
+        if not isinstance(child, list) or len(child) != 4:
+            raise ValueError("Invalid compositor group")
+        parent = child[0]
+        if (type(parent) is not int or not 0 <= parent < len(rows)
+                or depths[parent] >= _MAX_DEPTH):
+            raise ValueError("Invalid compositor group parent")
+        rows.append(child)
+        depths.append(depths[parent] + 1)
+    expected = []
+    for i, (_, _, _, types) in enumerate(rows):
+        if (not isinstance(types, dict) or len(types) > _MAX_NODES
+                or not all(isinstance(k, str) for k in types)):
+            raise ValueError("Invalid compositor nodes")
+        expected.extend((i, name) for name in sorted(types) if types[name] == "CompositorNodeGroup")
+    if expected != [(r[0], r[1]) for r in children]:
+        raise ValueError("Missing or unexpected compositor group")
+    parts = [{} for _ in rows]
+    indices = {f"g{i}": i for i in range(1, len(rows))}
+    for key, value in fields.items():
+        if key.startswith("g"):
+            prefix, _, key = key.partition("/")
+            if prefix not in indices or not key:
+                raise ValueError("Unknown compositor group")
+            parts[indices[prefix]][key] = value
+        else:
+            parts[0][key] = value
+    return rows, parts
+
+
 def _validate(scene, state):
     stack = hasattr(scene, "compositor_effects")
     legacy = not stack and not hasattr(scene, "compositing_node_group")
@@ -241,58 +322,64 @@ def _validate(scene, state):
     limit = (bpy.types.Node.bl_rna.properties["name"].length_max or 64) - 1
     count, seen = 0, set()
     for row, values in zip(state["layout"], fields):
-        if not isinstance(row, list) or len(row) != 3:
+        if not isinstance(row, list) or len(row) not in (3, 4):
             raise ValueError("Invalid compositor layout")
-        name, sockets, nodes = row
-        if (not nodegroups._text(name, 63) or bool(name) != stack or name in seen
-                or not isinstance(sockets, list) or len(sockets) > 64 or (legacy and sockets)
-                or not isinstance(nodes, dict)):
+        name, *layout = row
+        if not nodegroups._text(name, 63) or bool(name) != stack or name in seen:
             raise ValueError("Incompatible compositor layout")
         seen.add(name)
         if stack and any(type(values.get(k)) is not bool for k in ("preview", "render")):
             raise ValueError("Invalid compositor flags")
-        inputs_started = False
-        for i, socket in enumerate(sockets):
-            if not isinstance(socket, list) or len(socket) != 4:
-                raise ValueError("Invalid compositor socket")
-            label, direction, kind, opts = socket
-            if (not nodegroups._text(label) or direction not in ("INPUT", "OUTPUT")
-                    or (inputs_started and direction != "INPUT")
-                    or not isinstance(kind, str) or kind not in _SOCKETS or not isinstance(opts, dict)
-                    or any(k not in nodegroups._OPTIONS or not nodegroups._valid_option(kind, k, v)
-                           for k, v in opts.items())):
+        rows, parts = _split(layout, values)
+        for i_tree, ((_, _, sockets, nodes), values) in enumerate(zip(rows, parts)):
+            embedded = legacy and i_tree == 0
+            if not isinstance(sockets, list) or len(sockets) > 64 or (embedded and sockets):
                 raise ValueError("Invalid compositor interface")
-            if direction == "INPUT":
-                inputs_started = True
-                if stack and not nodegroups._valid_option(kind, "default_value", values.get(f"input/{i}")):
-                    raise ValueError("Invalid compositor effect value")
-        count += len(nodes)
-        if count > _MAX_NODES:
-            raise ValueError("Too many compositor nodes")
-        parents, links = TopologicalSorter(), TopologicalSorter()
-        for key, kind in nodes.items():
-            if (not key or not nodegroups._text(key, limit) or not isinstance(kind, str)
-                    or kind not in _TYPES or not hasattr(bpy.types, kind)
-                    or (legacy and kind in ("NodeGroupInput", "NodeGroupOutput"))
-                    or (not legacy and kind == "CompositorNodeComposite")):
-                raise ValueError("Unsupported compositor node")
-            parent = values.get(shaders._prefix(key) + "parent")
-            if not isinstance(parent, str) or (parent and nodes.get(parent) != "NodeFrame"):
-                raise ValueError("Invalid compositor frame")
-            if parent:
-                parents.add(key, parent)
-        for key, spec in values.items():
-            suffix = nodegroups._suffix(key)
-            if not suffix.startswith("/link/"):
-                continue
-            dest = key.partition(":")[2][:-len(suffix)]
-            if (dest not in nodes or not isinstance(spec, list) or len(spec) != 3
-                    or not isinstance(spec[0], str) or spec[0] not in nodes
-                    or not nodegroups._text(spec[1]) or type(spec[2]) is not bool):
-                raise ValueError("Invalid compositor link")
-            links.add(dest, spec[0])
-        parents.prepare()
-        links.prepare()
+            inputs_started = False
+            for i, socket in enumerate(sockets):
+                if not isinstance(socket, list) or len(socket) != 4:
+                    raise ValueError("Invalid compositor socket")
+                label, direction, kind, opts = socket
+                if (not nodegroups._text(label) or direction not in ("INPUT", "OUTPUT")
+                        or (inputs_started and direction != "INPUT")
+                        or not isinstance(kind, str) or kind not in _SOCKETS or not isinstance(opts, dict)
+                        or any(k not in nodegroups._OPTIONS or not nodegroups._valid_option(kind, k, v)
+                               for k, v in opts.items())):
+                    raise ValueError("Invalid compositor interface")
+                if direction == "INPUT":
+                    inputs_started = True
+                    if (stack and not i_tree and not nodegroups._valid_option(
+                            kind, "default_value", values.get(f"input/{i}"))):
+                        raise ValueError("Invalid compositor effect value")
+            count += len(nodes)
+            if count > _MAX_NODES:
+                raise ValueError("Too many compositor nodes")
+            parents, links = TopologicalSorter(), TopologicalSorter()
+            for key, kind in nodes.items():
+                if (not key or not nodegroups._text(key, limit) or not isinstance(kind, str)
+                        or kind not in _TYPES or not hasattr(bpy.types, kind)
+                        or (embedded and kind in ("NodeGroupInput", "NodeGroupOutput"))
+                        or (not embedded and kind == "CompositorNodeComposite")):
+                    raise ValueError("Unsupported compositor node")
+                parent = values.get(shaders._prefix(key) + "parent")
+                if not isinstance(parent, str) or (parent and nodes.get(parent) != "NodeFrame"):
+                    raise ValueError("Invalid compositor frame")
+                if parent:
+                    parents.add(key, parent)
+            for key, spec in values.items():
+                if key.startswith("g"):
+                    raise ValueError("Unexpected compositor group field")
+                suffix = nodegroups._suffix(key)
+                if not suffix.startswith("/link/"):
+                    continue
+                dest = key.partition(":")[2][:-len(suffix)]
+                if (dest not in nodes or not isinstance(spec, list) or len(spec) != 3
+                        or not isinstance(spec[0], str) or spec[0] not in nodes
+                        or not nodegroups._text(spec[1]) or type(spec[2]) is not bool):
+                    raise ValueError("Invalid compositor link")
+                links.add(dest, spec[0])
+            parents.prepare()
+            links.prepare()
     return fields
 
 
@@ -305,7 +392,42 @@ def valid_merge(state):
         return False
 
 
-def _build(tree, scene, layout, fields):
+def _rename_group(tree, scene, key, types, preview):
+    """Reuse a uniquely renamed private branch with identical content."""
+    existing = {n.name for n in tree.nodes if n.bl_idname == "CompositorNodeGroup"}
+    wanted = {name for name, kind in types.items() if kind == "CompositorNodeGroup"}
+    removed = existing - wanted
+    if len(removed) == 1 and wanted - existing == {key}:
+        node = tree.nodes[removed.pop()]
+        if _snapshot(node.node_tree, scene) == _snapshot(preview, scene):
+            node.name = key
+            return node
+    return None
+
+
+def _build(root, scene, layout, fields, created, preview=None):
+    rows, parts = _split(layout, fields)
+    # Resolve by the local parent node, never by the data-block's name.
+    # This keeps unrelated groups and other scenes completely untouched.
+    trees, bindings = [root], [{} for _ in rows]
+    checked = list(_walk(preview)) if preview and len(rows) > 1 else None
+    for i, (parent, key, _, _) in enumerate(rows[1:], 1):
+        node = trees[parent].nodes.get(key)
+        if not node and checked:
+            node = _rename_group(trees[parent], scene, key, rows[parent][3], checked[i][2])
+        child = node.node_tree if node and node.bl_idname == "CompositorNodeGroup" else None
+        if not child:
+            child = bpy.data.node_groups.new("Compositor Group", "CompositorNodeTree")
+            created.append(child)
+        bindings[parent][key] = child
+        trees.append(child)
+    for i in reversed(range(len(rows))):
+        _build_tree(trees[i], scene, rows[i][2:], parts[i], bindings[i])
+    if _snapshot(root, scene) != (layout, fields):
+        raise ValueError("Incompatible compositor node, setting or link")
+
+
+def _build_tree(tree, scene, layout, fields, bindings):
     sockets, types = layout
     if hasattr(tree, "allow_usage_in_scene_compositor_effect"):
         shaders._set(tree, "allow_usage_in_scene_compositor_effect", fields["allow_effect"])
@@ -321,6 +443,8 @@ def _build(tree, scene, layout, fields):
             node = tree.nodes.new(kind)
             node.name = name
             node.select = False
+        if name in bindings and node.node_tree != bindings[name]:
+            node.node_tree = bindings[name]
         nodes[name] = node
     for name, node in nodes.items():
         parent = nodes.get(fields[shaders._prefix(name) + "parent"])
@@ -346,8 +470,6 @@ def _build(tree, scene, layout, fields):
             shaders._set_default(socket, fields[prefix + key])
         shaders._apply_special(node, fields, prefix)
     shaders._apply_links(tree, nodes, fields)
-    if _snapshot(tree, scene) != (layout, fields):
-        raise ValueError("Incompatible compositor node, setting or link")
 
 
 def _replace_stack(scene, graphs, pending):
@@ -391,6 +513,7 @@ def _install(scene, state, graphs, renames):
     parts = _validate(scene, state)
     legacy = hasattr(scene, "node_tree")
     pending = []
+    created = []
     probe = None
     try:
         if legacy or hasattr(scene, "compositor_effects"):
@@ -411,7 +534,7 @@ def _install(scene, state, graphs, renames):
             else:
                 tree = bpy.data.node_groups.new(".BlendTogether preview", "CompositorNodeTree")
             pending.append((tree, name, layout, fields, flags))
-            _build(tree, scene, layout, fields)
+            _build(tree, scene, layout, fields, created)
             if flags:
                 effect = probe.compositor_effects.new(name)
                 if effect.name != name:
@@ -425,9 +548,9 @@ def _install(scene, state, graphs, renames):
             graphs = [(None, scene.node_tree)]
         names = [e.name if e else "" for e, _ in graphs]
         if renames or names == [row[0] for row in state["layout"]]:
-            for i, (_, _, layout, fields, flags) in enumerate(pending):
+            for i, (preview, _, layout, fields, flags) in enumerate(pending):
                 effect, current = graphs[i]
-                _build(current, scene, layout, fields)
+                _build(current, scene, layout, fields, created, preview)
                 if flags:
                     _set_effect(effect, flags)
             for effect, _, _, name in renames or ():
@@ -446,6 +569,11 @@ def _install(scene, state, graphs, renames):
             for tree, *_ in pending:
                 if not tree.users:
                     bpy.data.node_groups.remove(tree)
+        # Parents precede children, so unlinking a discarded preview releases
+        # its children before we inspect their user counts.
+        for child in created:
+            if not child.users:
+                bpy.data.node_groups.remove(child)
 
 
 def _renames(graphs, before, state):
@@ -484,11 +612,18 @@ def _edit_values(scene, graphs, before, state, renames):
     if renames is None or before.keys() != state.keys():
         return False
     changes = []
+    child_trees = {}
     for key, old in before.items():
         value = state[key]
         if key == "layout" or old == value:
             continue
         index, _, field = key.partition("/")
+        tree = None
+        if field.startswith("g"):
+            prefix, _, field = field.partition("/")
+            if index not in child_trees:
+                child_trees[index] = list(_walk(graphs[int(index)][1]))
+            tree = child_trees[index][int(prefix[1:])][2]
         suffix = nodegroups._suffix(field)
         if (key != "render" and field not in ("preview", "render") and not field.startswith("input/")
                 and suffix not in ("/location", "/width") and not suffix.startswith(("/i/", "/o/"))):
@@ -509,7 +644,7 @@ def _edit_values(scene, graphs, before, state, renames):
             attr = "value"
         else:
             name = field.partition(":")[2][:-len(suffix)]
-            node = graphs[int(index)][1].nodes[name]
+            node = (tree or graphs[int(index)][1]).nodes[name]
             if suffix in ("/location", "/width"):
                 owner, attr = node, suffix[1:]
             else:

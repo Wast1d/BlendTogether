@@ -85,7 +85,7 @@ _GEOMETRY.update("ShaderNode" + suffix for suffix in """
     TexGabor TexGradient TexMagic TexNoise TexVoronoi TexWave TexWhiteNoise ValToRGB
     Value VectorCurve VectorMath VectorRotate
 """.split())
-_GROUP_NODES = {"ShaderNodeGroup", "GeometryNodeGroup", "NodeGroupInput", "NodeGroupOutput"}
+_GROUP_NODES = {"ShaderNodeGroup", "GeometryNodeGroup", "CompositorNodeGroup", "NodeGroupInput", "NodeGroupOutput"}
 _SOCKET_REFS = {"MATERIAL": "materials", "OBJECT": "objects", "COLLECTION": "collections",
                 "IMAGE": "images"}
 

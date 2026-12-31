@@ -4,6 +4,7 @@
 import json
 from pathlib import Path
 import sys
+import tempfile
 
 import bpy
 
@@ -177,6 +178,123 @@ def reordered(state):
             result[str(1 - int(key[0])) + key[1:]] = value
     return result
 
+
+def nested_group(tree, name):
+    """Build the input first so socket IDs differ on the other client."""
+    child = bpy.data.node_groups.new(name, "CompositorNodeTree")
+    child.interface.new_socket(name="Image", in_out="INPUT", socket_type="NodeSocketColor")
+    child.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    child.interface.new_socket(name="Stops", in_out="INPUT", socket_type="NodeSocketFloat")
+    start = child.nodes.new("NodeGroupInput")
+    end = child.nodes.new("NodeGroupOutput")
+    grade = child.nodes.new("CompositorNodeExposure")
+    grade.name = "Exposure"
+    child.links.new(start.outputs[0], grade.inputs[0])
+    child.links.new(start.outputs[1], grade.inputs["Exposure"])
+    child.links.new(grade.outputs[0], end.inputs[0])
+    node = tree.nodes.new("CompositorNodeGroup")
+    node.name = name
+    node.node_tree = child
+    node.inputs["Stops"].default_value = 0.375
+    return node
+
+
+def nested():
+    source = bpy.context.scene
+    target = bpy.data.scenes.new("Peer")
+    tree, output = create(source)
+    outer = nested_group(tree, "Z/Grade")
+    inner = nested_group(outer.node_tree, "Subgroup")
+    other = nested_group(tree, "A")
+    outer.node_tree.links.new(inner.outputs[0], outer.node_tree.nodes["Exposure"].inputs[0])
+    tree.links.new(other.outputs[0], outer.inputs[0])
+    tree.links.new(outer.outputs[0], output.inputs[0])
+    image = inner.node_tree.nodes.new("CompositorNodeImage")
+    image.image = bpy.data.images.new("Nested Plate", width=4, height=4, alpha=True)
+    inner.node_tree.links.new(image.outputs[0], inner.node_tree.nodes["Exposure"].inputs[0])
+    base = transfer(source, target)
+    received = first(target).nodes[outer.name]
+    child = received.node_tree.nodes[inner.name]
+    assert child.node_tree != inner.node_tree and child.node_tree.users == 1
+    assert compositor.images(target) == {"Nested Plate": image.image}
+    assert child.node_tree.nodes["Exposure"].inputs[0].links[0].from_node.image == image.image
+    assert child.inputs["Stops"].default_value == 0.375
+    child.node_tree["local"] = 42
+    groups = len(bpy.data.node_groups)
+    # A fast socket change in one group and another in its sibling.
+    inner.inputs["Stops"].default_value = -0.5
+    first(target).nodes[other.name].inputs["Stops"].default_value = 1.5
+    conflicts = set()
+    merged = sync.merge("compositor/Main", base, wire(compositor.capture(source)),
+                        wire(compositor.capture(target)), conflicts, mesh)
+    assert not conflicts
+    for scene in source, target:
+        compositor.apply(scene, merged)
+        assert compositor.capture(scene) == merged
+    assert child.inputs["Stops"].default_value == -0.5
+    assert other.inputs["Stops"].default_value == 1.5
+    inner.node_tree.nodes["Exposure"].label = "Revised"
+    inner.node_tree.interface.items_tree[-1].name = "Compensation"
+    updated = transfer(source, target)
+    assert child.inputs["Compensation"].default_value == -0.5
+    assert child.node_tree["local"] == 42 and len(bpy.data.node_groups) == groups
+    assert child.node_tree.nodes["Exposure"].label == "Revised"
+
+    original = received.as_pointer()
+    for i in range(10):
+        outer.name = f"Grade {i}"
+        updated = transfer(source, target)
+        assert len(bpy.data.node_groups) == groups
+        assert first(target).nodes[outer.name].as_pointer() == original
+        assert child.node_tree["local"] == 42
+
+    # Malformed child bindings, unsupported nodes and missing images must not
+    # affect the original graph or leave disposable node groups behind.
+    for i, bad in ((0, 3), (1, "Missing")):
+        invalid = wire(updated)
+        invalid["layout"][0][3][-1][i] = bad
+        reject(target, invalid)
+    invalid = wire(updated)
+    invalid["layout"][0][3][-1][3]["Exposure"] = "CompositorNodeOutputFile"
+    reject(target, invalid)
+    link = next(k for k, v in updated.items() if k.startswith("0/g3/")
+                and "/link/" in k and isinstance(v, list) and v[0] == image.name)
+    loop = {**updated, link: ["Exposure", "Image", False]}
+    assert not compositor.valid_merge(loop)
+    reject(target, loop)
+    key = next(k for k in updated if k.endswith("/image"))
+    reject(target, {**updated, key: "Missing"})
+    reject(target, {**updated, "0/g99/node": 0.0})
+    duplicate = first(target).nodes.new("CompositorNodeGroup")
+    duplicate.node_tree = child.node_tree
+    try:
+        compositor.apply(target, None)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Detached a shared nested compositor")
+    first(target).nodes.remove(duplicate)
+    assert updated == compositor.capture(target)
+    animated = child.node_tree.nodes["Exposure"].inputs["Exposure"]
+    animated.keyframe_insert("default_value", frame=1)
+    try:
+        compositor.apply(target, None)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Detached an animated nested compositor")
+    child.node_tree.animation_data_clear()
+    assert updated == compositor.capture(target)
+    with tempfile.TemporaryDirectory() as work:
+        path = str(Path(work) / "compositor.blend")
+        bpy.context.preferences.filepaths.file_preview_type = "NONE"
+        assert bpy.ops.wm.save_as_mainfile(filepath=path, check_existing=False) == {"FINISHED"}
+        assert bpy.ops.wm.open_mainfile(filepath=path, load_ui=False) == {"FINISHED"}
+        restored = bpy.data.scenes["Peer"]
+        assert compositor.capture(restored) == updated
+        group = first(restored).nodes["Grade 9"].node_tree.nodes["Subgroup"]
+        assert group.node_tree["local"] == 42
+    print("Nested compositor groups, overrides, renames, images and persistence passed")
 
 def integration():
     from blend_together.scene import Scene
@@ -356,3 +474,5 @@ if __name__ == "__main__":
     run()
     bpy.ops.wm.read_factory_settings(use_empty=False)
     integration()
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    nested()

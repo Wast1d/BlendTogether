@@ -7,7 +7,7 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from peer_race import p, barrier, start, race
-from blender_compositor import create, first
+from blender_compositor import create, first, nested_group
 from blend_together import compositor, register, unregister
 
 
@@ -26,7 +26,26 @@ def run():
         grade.name = "Grade"
         tree.links.new(source.outputs[0], light.inputs[0])
         tree.links.new(light.outputs[0], grade.inputs[0])
-        tree.links.new(grade.outputs[0], target.inputs[0])
+        subgraph = nested_group(tree, "Finishing")
+        tree.links.new(grade.outputs[0], subgraph.inputs[0])
+        tree.links.new(subgraph.outputs[0], target.inputs[0])
+        nested = nested_group(subgraph.node_tree, "Foreground")
+        matte = nested.node_tree.nodes.new("CompositorNodeImage")
+        matte.name = "Matte"
+        matte.image = bpy.data.images.new("Matte", width=4, height=4, alpha=True)
+        matte.image.pixels[1] = 1.0
+        matte.image.update()
+        tint = nested.node_tree.nodes.new("CompositorNodeBrightContrast")
+        tint.name = "Grade"
+        nested.node_tree.links.new(matte.outputs[0], tint.inputs[0])
+        nested.node_tree.links.new(tint.outputs[0], nested.node_tree.nodes["Exposure"].inputs[0])
+        outer = subgraph.node_tree
+        over = outer.nodes.new("CompositorNodeAlphaOver")
+        background, foreground = [s for s in over.inputs if s.type == "RGBA"]
+        input_node = next(n for n in outer.nodes if n.bl_idname == "NodeGroupInput")
+        outer.links.new(input_node.outputs[0], background)
+        outer.links.new(nested.outputs[0], foreground)
+        outer.links.new(over.outputs[0], outer.nodes["Exposure"].inputs[0])
     room = start(share_textures=True)
     plate = first(scene).nodes["Plate"].image
     assert plate and plate.pixels[0] == 1.0 and (p.host or plate.packed_file)
@@ -44,6 +63,25 @@ def run():
     nodes = first(scene).nodes
     assert nodes["Exposure"].inputs["Exposure"].default_value == 1.25
     assert nodes["Grade"].inputs["Contrast"].default_value == 0.375
+    assert compositor.capture(scene) == room.replica.server["compositor/Main"]
+
+    def nested_adjust():
+        outer = first(scene).nodes["Finishing"]
+        inner = outer.node_tree.nodes["Foreground"]
+        image = inner.node_tree.nodes["Matte"].image
+        assert image and image.pixels[1] == 1.0 and (p.host or image.packed_file)
+        if p.host:
+            inner.inputs["Stops"].default_value = 0.75
+            outer.node_tree.update_tag()
+        else:
+            inner.node_tree.nodes["Grade"].inputs["Contrast"].default_value = 0.875
+            inner.node_tree.update_tag()
+
+    race("nested", nested_adjust)
+    inner = first(scene).nodes["Finishing"].node_tree.nodes["Foreground"]
+    assert inner.inputs["Stops"].default_value == 0.75
+    assert inner.node_tree.nodes["Grade"].inputs["Contrast"].default_value == 0.875
+    assert first(scene).nodes["Grade"].inputs["Contrast"].default_value == 0.375
     assert compositor.capture(scene) == room.replica.server["compositor/Main"]
     barrier("ok")
     print(p.role, "compositor initial join and simultaneous updates passed")
