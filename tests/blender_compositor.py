@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Background compositor round trips on Blender 4.2+, including 5.3 effects."""
+
+import json
+from pathlib import Path
+import sys
+
+import bpy
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from blend_together import compositor, sync  # noqa: E402
+
+
+def wire(value):
+    return json.loads(json.dumps(value, sort_keys=True, allow_nan=False))
+
+
+def create(scene, name="Main"):
+    if hasattr(scene, "node_tree"):
+        scene.use_nodes = True
+        tree = scene.node_tree
+        output = next(n for n in tree.nodes if n.bl_idname == "CompositorNodeComposite")
+    else:
+        tree = bpy.data.node_groups.new(name, "CompositorNodeTree")
+        tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+        output = tree.nodes.new("NodeGroupOutput")
+        if hasattr(scene, "compositor_effects"):
+            scene.compositor_effects.new(name).node_group = tree
+        else:
+            scene.compositing_node_group = tree
+    return tree, output
+
+
+def first(scene):
+    if hasattr(scene, "compositor_effects"):
+        return scene.compositor_effects[0].node_group
+    if hasattr(scene, "compositing_node_group"):
+        return scene.compositing_node_group
+    return scene.node_tree
+
+
+def transfer(source, target):
+    state = wire(compositor.capture(source))
+    compositor.apply(target, state)
+    assert compositor.capture(target) == state
+    return state
+
+
+def reject(target, state):
+    before = compositor.capture(target)
+    counts = len(bpy.data.scenes), len(bpy.data.node_groups)
+    try:
+        compositor.apply(target, state)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Invalid graph accepted")
+    assert before == compositor.capture(target)
+    assert counts == (len(bpy.data.scenes), len(bpy.data.node_groups))
+
+
+def run():
+    source = bpy.context.scene
+    target = bpy.data.scenes.new("Peer")
+    assert transfer(source, target) is None
+    tree, output = create(source)
+    nodes = tree.nodes
+    render = nodes.new("CompositorNodeRLayers")
+    render.name = "Render"
+    frame = nodes.new("NodeFrame")
+    frame.name = "Frame/🌏"
+    frame.label = "Grade"
+    frame.location = (-500, 300)
+    exposure = nodes.new("CompositorNodeExposure")
+    exposure.name = "Grade/link/é"
+    exposure.parent = frame
+    exposure.location = (40, -30)
+    exposure.inputs["Exposure"].default_value = 1.25
+    adjust = nodes.new("CompositorNodeBrightContrast")
+    adjust.inputs["Contrast"].default_value = 0.125
+    glare = nodes.new("CompositorNodeGlare")
+    if hasattr(glare, "glare_type"):
+        glare.glare_type = "FOG_GLOW"
+    else:
+        glare.inputs["Type"].default_value = "Fog Glow"
+    blur = nodes.new("CompositorNodeBlur")
+    curves = nodes.new("CompositorNodeCurveRGB")
+    curves.mapping.curves[0].points.new(0.5, 0.6)
+    curves.mapping.update()
+    ramp = nodes.new("CompositorNodeValToRGB" if tree.is_embedded_data else "ShaderNodeValToRGB")
+    ramp.color_ramp.elements.new(0.5).color = (0.25, 0.5, 0.75, 1)
+    image = nodes.new("CompositorNodeImage")
+    image.image = bpy.data.images.new("Local image", width=4, height=4)
+    reroute = nodes.new("NodeReroute")
+    for a, b in zip((render, exposure, adjust, glare, blur, reroute),
+                    (exposure, adjust, glare, blur, reroute, output)):
+        tree.links.new(a.outputs["Image"] if a != reroute else a.outputs[0],
+                       b.inputs["Image"] if b != reroute else b.inputs[0])
+    base = transfer(source, target)
+    other = first(target)
+    assert other.nodes["Render"].scene == target
+    assert other.nodes[image.name].image == image.image
+    selected = other.nodes[exposure.name]
+    selected.select = True
+    other.nodes.active = selected
+    pointer = selected.as_pointer()
+    exposure.inputs["Exposure"].default_value = -0.75
+    other.nodes[adjust.name].inputs["Contrast"].default_value = 0.5
+    ours, theirs = wire(compositor.capture(source)), wire(compositor.capture(target))
+    conflicts = set()
+    merged = sync.merge("compositor/Main", base, ours, theirs, conflicts, None)
+    assert not conflicts and len(sync.difference({"A": base}, {"A": merged})["changes"]["A"]) == 2
+    for scene in (source, target):
+        compositor.apply(scene, merged)
+        assert compositor.capture(scene) == merged
+    assert first(target).nodes[exposure.name].as_pointer() == pointer
+    assert selected.select and other.nodes.active == selected
+    assert exposure.inputs["Exposure"].default_value == -0.75
+    assert adjust.inputs["Contrast"].default_value == 0.5
+
+    # Removal, renaming, socket rewiring and render state.
+    nodes.remove(blur)
+    adjust.name = "Contrast"
+    tree.links.new(adjust.outputs[0], reroute.inputs[0]).is_muted = True
+    source.render.use_compositing = False
+    state = transfer(source, target)
+    assert not target.render.use_compositing
+    assert not any(n.bl_idname == "CompositorNodeBlur" for n in other.nodes)
+    for bad in ("CompositorNodeOutputFile", "ShaderNodeScript", "UnknownType"):
+        invalid = wire(state)
+        invalid["layout"][0][2]["Unexpected"] = bad
+        reject(target, invalid)
+    for suffix, bad in (("/i/Exposure", float("nan")), ("/i/Exposure", "1.5"),
+                        ("/image", "Missing"), ("/parent", "Unknown")):
+        field = next(k for k in state if k.endswith(suffix))
+        reject(target, {**state, field: bad})
+    link = next(k for k in state if "/link/" in k and isinstance(state[k], list)
+                and state[k][0] == "Render")
+    reject(target, {**state, link: ["Render", "Missing", False]})
+    reject(target, {**state, link: [exposure.name, "Image", False]})
+    reject(target, {**state, "0/base_path": "output"})
+    unsafe = other.nodes.new("CompositorNodeOutputFile")
+    for request in (None, state):
+        try:
+            compositor.apply(target, request)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Overwrote unsupported local graph")
+        assert other.nodes.get(unsafe.name) == unsafe
+    other.nodes.remove(unsafe)
+    assert compositor.capture(target) == state
+
+    if hasattr(source, "compositor_effects"):
+        second, final = create(source, "Bloom")
+        rgb = second.nodes.new("CompositorNodeRGB")
+        rgb.outputs[0].default_value = (1, 0, 0, 1)
+        second.links.new(rgb.outputs[0], final.inputs[0])
+        source.compositor_effects[0].enable_for_render = False
+        source.compositor_effects[1].enable_for_preview = False
+        transfer(source, target)
+        assert len(target.compositor_effects) == 2
+        assert not target.compositor_effects[1].enable_for_preview
+        source.compositor_effects.remove(source.compositor_effects[0])
+        transfer(source, target)
+        assert len(target.compositor_effects) == 1
+    compositor.apply(target, None)
+    assert compositor.capture(target) is None
+    transfer(source, target)
+    print("Compositor tests passed", bpy.app.version_string)
+
+
+if __name__ == "__main__":
+    run()
