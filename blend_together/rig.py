@@ -19,6 +19,8 @@ from mathutils import Matrix
 from . import mesh
 
 _MAX_BONES = 4096
+_MAX_COLLECTIONS = 512
+_MAX_MEMBERSHIPS = 65536
 _MAX_WEIGHTS = 4_000_000
 _PAIR = Struct("<If")
 _RIG = ("pose_position", "display_type", "show_names", "show_axes", "show_bone_custom_shapes")
@@ -274,11 +276,216 @@ def _apply_constraints(pose, items):
         _write(c, _CONSTRAINT_SETTINGS, item["props"])
 
 
+def _validate_collections(tree, rest):
+    """Parent-first depth-first order encodes both hierarchy and sibling order."""
+    if not isinstance(tree, list) or len(tree) > _MAX_COLLECTIONS:
+        raise ValueError("Invalid bone collection count")
+    names, path, total = set(), [], 0
+    for row in tree:
+        if not isinstance(row, list) or len(row) != 5:
+            raise ValueError("Invalid bone collection")
+        name, parent, visible, solo, members = row
+        _name(name)
+        if (name in names or not isinstance(parent, str) or type(visible) is not bool
+                or type(solo) is not bool or not isinstance(members, list)):
+            raise ValueError("Invalid bone collection settings")
+        while path and path[-1] != parent:
+            path.pop()
+        if (parent and not path) or len(path) >= 32:
+            raise ValueError("Missing or deeply nested bone collection parent")
+        names.add(name)
+        path.append(name)
+        total += len(members)
+        if (total > _MAX_MEMBERSHIPS
+                or any(not isinstance(b, str) or b not in rest for b in members)
+                or any(x >= y for x, y in zip(members, members[1:]))):
+            raise ValueError("Invalid bone collection membership")
+
+
+def _collections(data):
+    if len(data.collections_all) > _MAX_COLLECTIONS:
+        raise ValueError("Too many bone collections")
+    if not data.collections_all:
+        return []
+    members = defaultdict(list)
+    total = 0
+    for bone in data.bones:
+        total += len(bone.collections)
+        if total > _MAX_MEMBERSHIPS:
+            raise ValueError("Too many bone collection memberships")
+        for group in bone.collections:
+            members[group.name].append(bone.name)
+    tree = []
+    stack = list(reversed(list(data.collections)))
+    while stack:
+        group = stack.pop()
+        tree.append([group.name, group.parent.name if group.parent else "",
+                     group.is_visible, group.is_solo, sorted(members[group.name])])
+        stack.extend(reversed(list(group.children)))
+    return tree
+
+
+def _merge_collection_layout(base, local, remote):
+    # Each parent owns an ordered list of children. Separate branches can
+    # change together. Competing orders and ambiguous cross-moves cannot.
+    def branches(tree):
+        children = {"": []}
+        for name, parent, *_ in tree:
+            children[parent].append(name)
+            children[name] = []
+        return children
+
+    before, ours, theirs = map(branches, (base, local, remote))
+    result = {}
+    for parent in before.keys() | ours.keys() | theirs.keys():
+        old, left, right = (t.get(parent) for t in (before, ours, theirs))
+        if left != old and right != old and left != right:
+            return None
+        children = right if left == old else left
+        if children is not None:
+            result[parent] = children
+    layout, seen, stack = [], set(), [("", "")]
+    while stack:
+        name, parent = stack.pop()
+        if name in seen or name not in result:
+            return None
+        seen.add(name)
+        if name:
+            layout.append((name, parent))
+        stack.extend((child, name) for child in reversed(result[name]))
+    return layout if len(seen) == len(result) else None
+
+
+def merge_collections(base, local, remote, rest):
+    """Combine independent membership bits, flags and one unambiguous layout."""
+    try:
+        for tree in (base, local, remote):
+            _validate_collections(tree, rest)
+        layout = _merge_collection_layout(base, local, remote)
+        if layout is None:
+            return None
+        old, a, b = [{r[0]: r[2:] for r in tree} for tree in (base, local, remote)]
+        for name in old.keys() - (a.keys() & b.keys()):
+            # Removing a collection while the other artist edits its members
+            # or visibility would silently discard work.
+            if a.get(name, old[name]) != old[name] or b.get(name, old[name]) != old[name]:
+                return None
+        result = []
+        for name, parent in layout:
+            if name not in old:
+                if name in a and name in b and a[name] != b[name]:
+                    return None
+                result.append([name, parent, *(a.get(name) or b[name])])
+                continue
+            flags = [y if x == prev else x for prev, x, y in zip(old[name][:2], a[name], b[name])]
+            prev, x, y = (set(t[name][2]) for t in (old, a, b))
+            members = (x & y) | ((x | y) - prev)
+            result.append([name, parent, *flags, sorted(members)])
+        _validate_collections(result, rest)
+        return result
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _local_collections(data):
+    # Armature data can have its own drivers or animated collection visibility.
+    # An Action on the owning *object* (pose animation) is safe to keep.
+    animation = data.animation_data
+    return (data.users - int(data.use_fake_user) == 1
+            and not (animation and (animation.action or animation.drivers or animation.nla_tracks)))
+
+
+def _prepare_collections(data, state):
+    if "collections" not in state:
+        return None  # Older peers have no information about these collections.
+    tree = state["collections"]
+    _validate_collections(tree, state["rest"])
+    if tree == _collections(data):
+        return None
+    if not _local_collections(data):
+        raise ValueError("Bone collections require local single-user unanimated armature data")
+    names = {r[0] for r in tree}
+    for group in data.collections_all:
+        if not group.is_editable or (group.name not in names and group.keys()):
+            raise ValueError("Cannot remove protected bone collections")
+    return tree
+
+
+def _write_collections(data, tree, before):
+    groups, all_groups = data.collections, data.collections_all
+    names = {r[0] for r in tree}
+    # Release descendants before moving a parent. Blender can dereference
+    # stale sibling indices if a subtree is removed after reparenting.
+    if [r[:2] for r in before] != [r[:2] for r in tree]:
+        groups.active = None
+        for name, parent, *_ in reversed(before):
+            if parent:
+                all_groups[name].parent = None
+        for name in reversed(all_groups.keys()):
+            if name not in names:
+                groups.remove(all_groups[name])
+        for name, parent, *_ in tree:
+            target = all_groups[parent] if parent else None
+            group = all_groups.get(name)
+            if group is None:
+                groups.new(name, parent=target)
+            elif target:
+                group.parent = target
+    positions = defaultdict(int)
+    memberships = {row[0]: row[4] for row in before}
+    for name, parent, visible, solo, members in tree:
+        group = all_groups[name]
+        if group.child_number != positions[parent]:
+            group.child_number = positions[parent]
+        positions[parent] += 1
+        if group.is_visible != visible:
+            group.is_visible = visible
+        if group.is_solo != solo:
+            group.is_solo = solo
+        if memberships.get(name, []) == members:
+            continue
+        current = set(memberships.get(name, ()))
+        target = set(members)
+        for bone in current - target:
+            group.unassign(data.bones[bone])
+        for bone in target - current:
+            group.assign(data.bones[bone])
+
+
+def _apply_collections(data, tree):
+    if tree is None:
+        return
+    before = _collections(data)
+    active = data.collections.active_name
+    expanded = {g.name: g.is_expanded for g in data.collections_all}
+    try:
+        _write_collections(data, tree, before)
+        if _collections(data) != tree:
+            raise ValueError("Blender changed the bone collection tree")
+    except Exception:
+        _write_collections(data, before, _collections(data))
+        raise
+    finally:
+        for name, flag in expanded.items():
+            group = data.collections_all.get(name)
+            if group and group.is_expanded != flag:
+                group.is_expanded = flag
+        data.collections.active = data.collections_all.get(active) if active else None
+
+
 def capture(obj):
     """Snapshot an armature object in Object or Pose Mode."""
     _guard(obj, "ARMATURE")
     state = {"rest": _rest(obj.data), "display": _read(obj.data, _RIG)}
     _validate_rest(state["rest"])
+    if _local_collections(obj.data):
+        try:
+            tree = _collections(obj.data)
+            _validate_collections(tree, state["rest"])
+        except ValueError:
+            pass  # Leave oversize trees local without blocking the pose or skin.
+        else:
+            state["collections"] = tree
     for bone in obj.data.bones:
         name = bone.name
         pose = obj.pose.bones[name]
@@ -319,7 +526,9 @@ def apply(obj, state):
         if control and control not in rest:
             raise ValueError("Missing custom shape bone")
         _check_constraints(state.get("constraints/" + name))
+    collections = _prepare_collections(obj.data, state)
     _update_rest(obj, rest)
+    _apply_collections(obj.data, collections)
     _write(obj.data, _RIG, state["display"])
     for name in rest:
         bone, pose = obj.data.bones[name], obj.pose.bones[name]

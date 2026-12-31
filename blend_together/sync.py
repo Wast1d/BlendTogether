@@ -262,6 +262,12 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
         if ours == original or ours == theirs:
             continue
         if original != theirs:
+            if topic.startswith("rig/") and key == "collections" and geometry is not None:
+                from . import rig
+                groups = rig.merge_collections(original, ours, theirs, base.get("rest"))
+                if groups is not None:
+                    merged[key] = groups
+                    continue
             if topic.startswith("multires/") and key == "settings":
                 layout = base.get("topology")
                 total = layout[1] if isinstance(layout, list) and len(layout) == 3 else None

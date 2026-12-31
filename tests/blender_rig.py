@@ -9,7 +9,7 @@ import sys
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from blend_together import rig
+from blend_together import mesh, rig, sync
 
 
 def wire(value):
@@ -210,6 +210,195 @@ def skin_case(obj):
     assert rig.capture_skin(dst) is None
 
 
+def collection_case():
+    obj = build()
+    root = obj.data.collections.new("Controls / 主")
+    left = obj.data.collections.new("Left", parent=root)
+    child = obj.data.collections.new("Finger", parent=left)
+    obj.data.collections.new("Right", parent=root)
+    obj.data.collections.new("Empty")
+    left.assign(obj.data.bones["Root"])
+    child.assign(obj.data.bones["Root"])
+    child.assign(obj.data.bones["Arm/左"])
+    dst = armature("Organized")
+    src = wire(rig.capture(obj))
+    rig.apply(dst, src)
+    data = dst.data
+    cols = data.collections_all
+    assert rig.capture(dst)["collections"] == src["collections"]
+    assert set(data.bones["Root"].collections.keys()) == {"Left", "Finger"}
+    assert cols["Finger"].parent == cols["Left"] and not cols["Empty"].bones
+    activate(dst)
+    bpy.ops.object.mode_set(mode="POSE")
+    data.bones.active = data.bones["Root"]
+    pose = dst.pose.bones["Root"]
+    selected = pose if hasattr(pose, "select") else pose.bone
+    selected.select = True
+    pose.keyframe_insert(data_path="location", index=0, frame=3)
+    action = dst.animation_data.action
+    cols["Left"]["private"] = 17
+    cols["Left"].is_expanded = True
+    data.collections.active = cols["Finger"]
+    # Turn a descendant into an ancestor and replace an unrelated branch.
+    child.parent = None
+    root.parent = child
+    child.child_number = 0
+    left.is_visible = False
+    right = obj.data.collections_all["Right"]
+    right.is_solo = True
+    right.child_number = 0
+    right.assign(obj.data.bones["Control"])
+    child.unassign(obj.data.bones["Root"])
+    obj.data.collections.remove(obj.data.collections["Empty"])
+    obj.data.collections.new("Unused", parent=child)
+    src = wire(rig.capture(obj))
+    rig.apply(dst, src)
+    assert rig.capture(dst)["collections"] == src["collections"]
+    assert cols["Controls / 主"].parent == cols["Finger"]
+    assert cols["Right"].child_number == 0 and cols["Right"].is_solo
+    assert not cols["Left"].is_visible and cols["Left"]["private"] == 17
+    assert data.collections.active == cols["Finger"] and cols["Left"].is_expanded
+    assert data.bones.active.name == "Root" and selected.select
+    assert dst.mode == "POSE" and dst.animation_data.action == action
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    before = rig.capture(dst)
+    # A legacy sender cannot erase local categories. No structure changes
+    # are allowed to strand custom data, shared owners or animation curves.
+    rig.apply(dst, {k: v for k, v in src.items() if k != "collections"})
+    assert rig.capture(dst) == before
+    for invalid in (
+        None, [], {}, [["Root", "", True]],
+        [["X", "X", True, False, []]], [["X", "gone", True, False, []]],
+        [["X", "", True, False, []]] * 2, [["X", "", 1, False, []]],
+        [["X", "", True, False, ["Root", "Root"]]], [["X", "", True, False, ["absent"]]],
+        [[str(i), "", True, False, []] for i in range(513)],
+        [[str(i), str(i - 1) if i else "", True, False, []] for i in range(33)],
+    ):
+        changed = copy.deepcopy(src)
+        changed["rest"]["Control"][3][2] = 4
+        changed["collections"] = invalid
+        rejected(rig.apply, dst, changed)
+        assert rig.capture(dst) == before
+    changed = copy.deepcopy(src)
+    changed["collections"][0][2] = False
+    sibling = dst.copy()
+    bpy.context.collection.objects.link(sibling)
+    rejected(rig.apply, dst, changed)
+    assert "collections" not in rig.capture(dst)
+    bpy.data.objects.remove(sibling, do_unlink=True)
+    assert rig.capture(dst) == before
+    cols["Left"].keyframe_insert(data_path="is_visible", frame=3)
+    assert "collections" not in rig.capture(dst)
+    rejected(rig.apply, dst, changed)
+    assert not cols["Left"].is_visible and data.animation_data.action
+    data.animation_data_clear()
+    assert rig.capture(dst) == before
+    del cols["Left"]["private"]
+    rig.apply(dst, src | {"collections": []})
+    assert not data.collections_all and not data.collections.active
+    assert not data.bones["Root"].collections and dst.animation_data.action == action
+    print("Bone collection hierarchy, selection, protected data and legacy senders passed")
+
+
+def collection_merge():
+    rest = {"Root": [], "Hand": [], "Foot": []}
+
+    def merge(a, b, conflict=False):
+        original = {"collections": base, "rest": rest}
+        errors = set()
+        result = sync.merge("rig/Artist", original, original | {"collections": a},
+                            original | {"collections": b}, errors, mesh)
+        assert bool(errors) == conflict
+        return result["collections"]
+
+    base = [["Main", "", True, False, ["Root"]], ["Other", "", True, False, []]]
+    left = [["Main", "", False, False, ["Hand"]], base[1]]
+    right = [["Main", "", True, True, ["Foot", "Root"]], base[1]]
+    expected = [["Main", "", False, True, ["Foot", "Hand"]], base[1]]
+    assert merge(left, right) == merge(right, left) == expected
+    # Combine a new parent and a paint on a retained collection. A competing
+    # deletion or a second layout goes to the first accepted version.
+    layout = [base[1], ["Main", "Other", True, False, ["Root"]]]
+    moved = [base[1], ["Main", "Other", False, False, ["Hand"]]]
+    assert merge(layout, left) == merge(left, layout) == moved
+    removed = [base[1]]
+    assert merge(removed, left, True) == left and merge(left, removed, True) == removed
+    assert merge(layout, removed, True) == removed
+    assert merge(removed, layout, True) == layout
+    assert merge(right, [["Main"]], True) == [["Main"]]
+    child = ["Thumb", "Main", True, False, ["Hand"]]
+    toe = ["Toe", "Other", True, False, ["Foot"]]
+    l, r = [base[0], child, base[1]], [*base, toe]
+    assert merge(l, r) == merge(r, l) == [*l, toe]
+    # The same child name cannot end up under two parents.
+    duplicate = [*base, ["Thumb", "Other", True, False, ["Hand"]]]
+    assert merge(l, duplicate, True) == duplicate
+    # Individually valid moves can join into a disconnected cycle.
+    base = [["A", "", True, False, []], ["X", "A", True, False, []],
+            ["B", "", True, False, []], ["Y", "B", True, False, []]]
+    l = [base[0], base[2], base[3], ["X", "Y", True, False, []]]
+    r = [base[0], base[1], ["Y", "X", True, False, []], base[2]]
+    assert merge(l, r, True) == r and merge(r, l, True) == l
+    print("Independent membership, display flags, parent changes and conflicts passed")
+
+
+def collection_reorganization():
+    # Moving an ancestor under one of its former descendants and removing
+    # several neighboring branches used to crash Blender on the next removal.
+    active = armature("Organize")
+    activate(active)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bone = active.data.edit_bones.new("Joint")
+    bone.tail.z = 1
+    bpy.ops.object.mode_set(mode="OBJECT")
+    before = rig.capture(active)
+    for pairs in (
+        "c- fc gc nc jc mj oj dj bj kc ac ec le ie hc",
+        "g- ig hg d- a- ea ka ck bc fc ja",
+    ):
+        tree = [[name, "" if parent == "-" else parent, True, False, ["Joint"]]
+                for name, parent in pairs.split()]
+        rig.apply(active, before | {"collections": tree})
+        assert rig.capture(active)["collections"] == tree
+        if "n" in active.data.collections_all:
+            active.data.collections.active = active.data.collections_all["j"]
+    assert active.data.collections.active.name == "j"
+
+    # A local tree beyond the depth budget should leave pose channels usable.
+    parent = None
+    for i in range(33):
+        parent = active.data.collections.new(f"Deep {i}", parent=parent)
+    snapshot = rig.capture(active)
+    assert "collections" not in snapshot and "pose/Joint" in snapshot
+
+
+def collection_save():
+    import tempfile
+    obj = build()
+    root = obj.data.collections.new("Rig")
+    nested = obj.data.collections.new("Animation", parent=root)
+    nested.assign(obj.data.bones["Root"])
+    nested.is_solo = True
+    dst = armature("Reload")
+    src = wire(rig.capture(obj))
+    rig.apply(dst, src)
+    dst.pose.bones["Root"].keyframe_insert(data_path="location", frame=2)
+    with tempfile.TemporaryDirectory() as work:
+        path = str(Path(work) / "collections.blend")
+        bpy.context.preferences.filepaths.file_preview_type = "NONE"
+        assert bpy.ops.wm.save_as_mainfile(filepath=path, check_existing=False) == {"FINISHED"}
+        assert bpy.ops.wm.open_mainfile(filepath=path, load_ui=False) == {"FINISHED"}
+        dst = bpy.data.objects["Reload"]
+        assert rig.capture(dst)["collections"] == src["collections"]
+        assert dst.animation_data.action
+    print("Bone collections and pose animation survived file reload")
+
+
 skin_case(rig_case())
 constraint_case()
+collection_case()
+collection_merge()
+collection_reorganization()
+collection_save()
 print("Armature, pose, constraints and skin tests passed")

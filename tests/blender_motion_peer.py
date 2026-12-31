@@ -10,12 +10,77 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_advanced as peer
-from blend_together import animation, register, ui, unregister
+from peer_race import race
+from blend_together import animation, register, rig, ui, unregister
 
 
 def modal(*ids):
     ops = [SimpleNamespace(bl_idname=name) for name in ids]
     return SimpleNamespace(windows=[SimpleNamespace(modal_operators=ops)])
+
+
+def bone_collections(room, arm, bone):
+    bpy.ops.object.select_all(action="DESELECT")
+    arm.select_set(True)
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode="POSE")
+    data = arm.data
+    cols = data.collections_all
+    assert cols["Empty"].parent == cols["Hands"] and not cols["Empty"].bones
+    assert cols["Hands"].parent == cols["Controls"]
+    assert bone.name in cols["Hands"].bones
+    index = "Empty" if peer.host else "Controls"
+    data.collections.active = cols[index]
+    action = arm.animation_data.action
+
+    def assign():
+        if peer.host:
+            cols["Empty"].assign(bone.bone)
+        else:
+            cols["Empty"].is_visible = False
+            cols["Hands"].unassign(bone.bone)
+        data.update_tag()
+
+    race("membership", assign)
+    assert bone.name in cols["Empty"].bones and not cols["Empty"].is_visible
+    assert not cols["Hands"].bones
+
+    def organize():
+        if peer.host:
+            cols["Hands"].parent = None
+            cols["Hands"].child_number = 0
+            data.collections.new("Feet", parent=cols["Controls"])
+        else:
+            cols["Empty"].is_solo = True
+        # Direct RNA reparenting can omit Blender's depsgraph notification.
+        data.update_tag()
+
+    race("organize", organize)
+    assert cols["Feet"].parent == cols["Controls"] and cols["Hands"].child_number == 0
+    assert cols["Empty"].is_solo and not cols["Empty"].is_visible
+
+    def siblings():
+        if peer.host:
+            data.collections.new("Fingers", parent=cols["Hands"])
+        else:
+            data.collections.new("Toes", parent=cols["Feet"])
+        data.update_tag()
+
+    race("separate-branches", siblings)
+    assert cols["Fingers"].parent == cols["Hands"] and cols["Toes"].parent == cols["Feet"]
+    assert data.collections.active_name == index and arm.mode == "POSE"
+    assert arm.animation_data.action == action
+    assert rig.capture(arm)["collections"] == room.replica.server["rig/Ribbon"]["collections"]
+    # Also test direct RNA changes without explicitly tagging an update.
+    if peer.host:
+        cols["Feet"].name = "Legs"
+        peer.wait("renamed")
+    else:
+        peer.until("collection rename", lambda: "Legs" in cols)
+        peer.signal("renamed")
+    assert cols["Legs"].parent == cols["Controls"] and cols["Toes"].parent == cols["Legs"]
+    assert data.collections.active_name == index
+    print(peer.role, "live concurrent bone collections on an animated rig passed", flush=True)
 
 
 def bendy_bones(room):
@@ -26,6 +91,10 @@ def bendy_bones(room):
         arm.name = "Ribbon"
         bone = arm.pose.bones[0]
         bone.bone.bbone_segments = 4
+        controls = arm.data.collections.new("Controls")
+        hands = arm.data.collections.new("Hands", parent=controls)
+        hands.assign(bone.bone)
+        arm.data.collections.new("Empty", parent=hands)
         for frame, amount in ((1, 0.125), (12, 0.75)):
             bone.bbone_scalein[2] = bone.ik_stretch = amount
             bone.keyframe_insert(data_path="bbone_scalein", index=2, frame=frame)
@@ -46,6 +115,7 @@ def bendy_bones(room):
         peer.until("host scale", lambda: bone.bbone_scalein[1] == 1.5)
         peer.signal("host-scale")
     peer.until("rig settled", lambda: not room.replica.waiting and not room.replica.pending)
+    bone_collections(room, arm, bone)
     assert bone.bone.bbone_segments == 4
     assert bone.ik_stretch == bone.bbone_scalein[2] == (0.125 if peer.host else 0.75)
     assert room.replica.server["anim/object/Ribbon"] == animation.capture(arm)
