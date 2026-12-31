@@ -75,6 +75,98 @@ def block_name(name):
     return name
 
 
+def _bone_cycles(entries, state):
+    # Reject every requested attachment in a cycle before assigning even
+    # its first ordinary object parent. Parent links form a functional graph.
+    done = set()
+    for _, key, _ in entries:
+        path = {}
+        while key and key not in done:
+            if key in path:
+                yield from list(path)[path[key]:]
+                break
+            path[key] = len(path)
+            fields = state.get("object/" + key)
+            target = fields.get("parent") if isinstance(fields, dict) else None
+            if isinstance(target, list) and target:
+                target = target[0]
+            key = target if isinstance(target, str) else None
+        done.update(path)
+
+
+class _MissingBone(ValueError):
+    """Retry a child assignment when its deferred rig arrives."""
+
+
+def _attach(obj, parent, bone, inverse):
+    # Blender clears the inverse on some parent changes. Set it last.
+    if obj.parent != parent:
+        if obj.parent_type == "BONE":
+            obj.parent_type = "OBJECT"
+        obj.parent = parent
+    kind = "BONE" if bone else "OBJECT"
+    if obj.parent_type != kind:
+        obj.parent_type = kind
+    if obj.parent_bone != bone:
+        obj.parent_bone = bone
+    expected = plain(inverse)
+    if plain(obj.matrix_parent_inverse) != expected:
+        obj.matrix_parent_inverse = inverse
+    if (obj.parent != parent or obj.parent_type != kind or obj.parent_bone != bone
+            or plain(obj.matrix_parent_inverse) != expected):
+        raise ValueError("Blender refused parent change")
+
+
+def _apply_parent(obj, fields, objects):
+    if "parent" not in fields:
+        return
+    target = fields["parent"]
+    if obj.parent_type not in {"OBJECT", "BONE"}:
+        if isinstance(target, list):
+            raise ValueError("Cannot replace a local special parent")
+        return
+    bone = ""
+    if isinstance(target, list):
+        if len(target) != 3 or "inverse" in fields:
+            raise ValueError("Invalid bone parent")
+        target, bone, values = target
+        rig._name(bone)
+    else:
+        values = fields["inverse"]
+    if not isinstance(target, str) or "\0" in target or (bone and not target):
+        raise ValueError("Invalid parent")
+    parent = objects.get(target)
+    if bone and (not parent or parent.type != "ARMATURE" or not local(parent.data)
+                 or parent.data.is_editmode or bone not in parent.data.bones):
+        raise _MissingBone("Missing or unavailable parent bone")
+    if target and not parent:
+        raise ValueError("Missing parent")
+    if (not isinstance(values, list) or len(values) != 4
+            or any(not isinstance(row, list) or len(row) != 4
+                   or any(type(v) not in (int, float) or not math.isfinite(v) or abs(v) > 3.4028235e38
+                          for v in row) for row in values)):
+        raise ValueError("Invalid parent inverse")
+    if (obj.parent == parent and (obj.parent_type == "BONE") == bool(bone)
+            and obj.parent_bone == bone and plain(obj.matrix_parent_inverse) == values):
+        return
+    # Read the live chain. Earlier assignments in this batch may not have
+    # reached the evaluated dependency graph yet.
+    seen = {obj.session_uid}
+    current = parent
+    while current:
+        if current.session_uid in seen:
+            raise ValueError("Cyclic parent")
+        seen.add(current.session_uid)
+        current = current.parent
+    previous = (obj.parent, obj.parent_bone if obj.parent_type == "BONE" else "",
+                obj.matrix_parent_inverse.copy())
+    try:
+        _attach(obj, parent, bone, Matrix(values))
+    except APPLY_ERRORS:
+        _attach(obj, *previous)
+        raise
+
+
 def shader_groups(tree, result):
     if not tree:
         return
@@ -118,6 +210,7 @@ class Scene:
         self.dirty = set()
         self.warnings = {}
         self.failures = {}
+        self.pending_parents = {}
 
     def scene(self):
         scene = bpy.context.scene
@@ -566,6 +659,18 @@ class Scene:
             if obj.parent_type == "OBJECT":
                 fields["parent"] = self.identify(obj.parent) if obj.parent else ""
                 fields["inverse"] = plain(obj.matrix_parent_inverse)
+            elif obj.parent_type == "BONE":
+                parent = obj.parent
+                if (local(parent) and parent.type == "ARMATURE" and local(parent.data)
+                        and parent.name in scene.objects and obj.parent_bone in parent.data.bones):
+                    # Keep armature identity, bone and inverse together for
+                    # three-way merges. A bone switch changes the local frame.
+                    fields["parent"] = [self.identify(parent), obj.parent_bone, plain(obj.matrix_parent_inverse)]
+                else:
+                    self.warnings[key] = "Missing or unavailable parent bone"
+                    for prop in ("parent", "inverse"):
+                        if prop in previous.get(key, {}):
+                            fields[prop] = previous[key][prop]
             if obj.type == "MESH":
                 fields["modifiers"] = capture_modifiers(obj)
                 nodegroups.collect(obj, groups, materials)
@@ -884,17 +989,7 @@ class Scene:
     def apply_object(self, obj, fields, objects, scene, state=None):
         if obj.mode != "OBJECT" and obj.mode != "SCULPT":
             raise ValueError("Object is busy")
-        if "parent" in fields and obj.parent_type == "OBJECT":
-            target = fields["parent"]
-            parent = objects.get(target)
-            if target and not parent:
-                raise ValueError("Missing parent")
-            if parent == obj or (parent and parent in obj.children_recursive):
-                raise ValueError("Cyclic parent")
-            if obj.parent != parent:
-                obj.parent = parent
-            if plain(obj.matrix_parent_inverse) != fields["inverse"]:
-                obj.matrix_parent_inverse = Matrix(fields["inverse"])
+        _apply_parent(obj, fields, objects)
         constraints = fields.get("constraints")
         if constraints is not None:
             if any(c["type"] == "IK" for c in constraints):
@@ -938,19 +1033,44 @@ class Scene:
         # Create data-blocks first, then resolve references and copy their contents.
         phases = ("object", "texture", "group", "material", "parent", "slots", "mesh",
                   "lattice", "curve_slots", "curve", "font", "ink_slots", "pencil",
-                  "light", "emitter", "camera", "world", "rig", "skin", "multires", "physics", "anim",
+                  "light", "emitter", "camera", "world", "rig", "bone_parent", "skin", "multires", "physics", "anim",
                   "notes", "scene", "compositor")
         if (self.share_textures and "compositor/Main" in self.failures and "compositor/Main" in state
                 and _compositor_textures(state["compositor/Main"]).intersection(touched)):
             touched = set(touched) | {"compositor/Main"}
+        # A rig can arrive later if another editor is holding its rest
+        # bones. Retry only the same child and its still-current binding.
+        retry = set()
+        for topic, (uid, expected) in self.pending_parents.items():
+            obj = objects.get(topic[7:])
+            fields = state.get(topic)
+            if (obj and obj.session_uid == uid and obj.mode == "OBJECT"
+                    and "rig/" + expected[0] in touched and isinstance(fields, dict)
+                    and fields.get("parent") == expected):
+                retry.add(topic)
+        if retry:
+            touched = set(touched) | retry
         by_type = {phase: [] for phase in phases}
         for topic in sorted(touched):
+            self.pending_parents.pop(topic, None)
             kind, _, key = topic.partition("/")
             self.failures.pop(topic, None)
             if kind in by_type:
                 by_type[kind].append((topic, key, state.get(topic)))
-        by_type["parent"] = by_type["object"]
+        # A new armature has no bones until the rig phase builds its rest
+        # skeleton. Keep ordinary modifier and object setup in its old phase.
+        by_type["parent"], by_type["bone_parent"] = [], []
+        for entry in by_type["object"]:
+            fields = entry[2]
+            binding = fields.get("parent") if isinstance(fields, dict) else None
+            phase = "bone_parent" if isinstance(binding, list) else "parent"
+            by_type[phase].append(entry)
         skins, blocked = self.stage(scene, objects, state, previous, by_type)
+        for key in _bone_cycles(by_type["bone_parent"], state):
+            topic = "object/" + key
+            if topic in touched:
+                blocked.add(topic)
+                self.failures[topic] = "Cyclic parent"
         for phase in phases:
             if phase == "group":
                 if by_type[phase]:
@@ -1034,11 +1154,14 @@ class Scene:
                             if camera.dof.focus_object != focus:
                                 camera.dof.focus_object = focus
                             self.apply_block(phase, key, values, previous.get(topic))
-                    elif phase == "parent":
+                    elif phase in ("parent", "bone_parent"):
                         if topic not in self.failures:
                             self.apply_object(objects[key], values, objects, scene, state)
                     else:
                         self.apply_block(phase, block_name(key), values, previous.get(topic))
+                except _MissingBone as exc:
+                    self.pending_parents[topic] = (objects[key].session_uid, values["parent"])
+                    self.failures[topic] = str(exc)
                 except APPLY_ERRORS as exc:
                     self.failures[topic] = str(exc) or "Unsupported change"
         bpy.context.view_layer.update()

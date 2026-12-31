@@ -6,6 +6,7 @@ import sys
 import time
 
 import bpy
+from mathutils import Matrix
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import blend_together
@@ -61,6 +62,102 @@ def test_scene():
     assert address("100.78.1.4") == "100.78.1.4"
 
 
+def test_bone_parenting():
+    adapter = scene.Scene(bpy.context.scene)
+    bpy.ops.object.armature_add()
+    arm = bpy.context.object
+    arm.name = "Rig"
+    root = arm.data.bones[0]
+    root.name = 'Base "R" / 目'
+    bpy.ops.object.mode_set(mode="EDIT")
+    tip = arm.data.edit_bones.new("Tip")
+    tip.parent = arm.data.edit_bones[0]
+    tip.head, tip.tail = (0, 0, 1), (0, 1, 1)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    arm.location = (1, 2, 3)
+    arm.rotation_euler.z = 0.125
+    arm.pose.bones[0].location.x = 0.5
+    prop = bpy.data.objects.new("Held", None)
+    bpy.context.scene.collection.objects.link(prop)
+    topic = "object/Held"
+
+    def snapshot():
+        bpy.context.view_layer.update()
+        return adapter.capture({}, full=True)
+
+    def verify(state, world):
+        assert not adapter.failures, adapter.failures
+        assert snapshot()[topic] == state[topic]
+        assert prop.matrix_world == world
+
+    free = snapshot()
+    prop.parent = arm
+    prop.parent_type = "BONE"
+    prop.parent_bone = arm.data.bones[0].name
+    prop.location = (-1, 0.5, 0.25)
+    prop.matrix_parent_inverse = Matrix.Translation((4, -2, 1)) @ Matrix.Rotation(0.25, 4, "Z")
+    attached = snapshot()
+    world = prop.matrix_world.copy()
+    assert wire.encode(sync.difference(free, attached))
+    prop.parent_bone = "Tip"
+    prop.matrix_parent_inverse = Matrix.Translation((-3, 0.25, 0.5))
+    second = snapshot()
+    second_world = prop.matrix_world.copy()
+    assert world != second_world
+    adapter.apply(attached, {topic}, second)
+    verify(attached, world)
+    adapter.apply(second, {topic}, attached)
+    verify(second, second_world)
+    assert prop.parent_bone == "Tip"
+    ref = second[topic]["parent"]
+    for invalid in (["Rig", "Absent", ref[2]], ["Camera", "Tip", ref[2]],
+                    ["Gone", "Tip", ref[2]], ["Rig", "Tip", [[0]]],
+                    ["Rig", "Tip", [[float("inf")] * 4] * 4], ["Rig", "Tip"]):
+        adapter.apply({topic: second[topic] | {"parent": invalid}}, {topic}, second)
+        assert topic in adapter.failures
+        assert prop.matrix_world == second_world and snapshot()[topic] == second[topic]
+    adapter.apply(attached, {topic}, second)
+    verify(attached, world)
+    arm_topic = "object/Rig"
+    adapter.apply({arm_topic: attached[arm_topic] | {"parent": "Held"}}, {arm_topic}, attached)
+    assert "Cyclic parent" in adapter.failures[arm_topic]
+    assert not arm.parent and prop.matrix_world == world
+    adapter.apply(attached, {arm_topic}, attached)
+    verify(attached, world)
+    # Going from bone to object parenting on the same armature must reset
+    # parent_type even though the object pointer is unchanged.
+    ordinary = free[topic] | {"parent": "Rig"}
+    adapter.apply({topic: ordinary}, {topic}, attached)
+    assert prop.parent == arm and prop.parent_type == "OBJECT" and not prop.parent_bone
+    adapter.apply(attached, {topic}, free)
+    verify(attached, world)
+    adapter.apply(free, {topic}, attached)
+    assert not prop.parent and not prop.parent_bone and prop.parent_type == "OBJECT"
+    assert snapshot()[topic] == free[topic]
+    cycle = {arm_topic: attached[arm_topic] | {"parent": "Held"}, topic: attached[topic]}
+    adapter.apply(cycle, set(cycle), free)
+    assert all(adapter.failures[k] == "Cyclic parent" for k in cycle)
+    assert not arm.parent and not prop.parent
+    adapter.apply(free, set(cycle), free)
+    # A deferred rest-bone update can be the only topic received on retry.
+    bpy.context.view_layer.objects.active = arm
+    bpy.ops.object.mode_set(mode="EDIT")
+    arm.data.edit_bones.remove(arm.data.edit_bones["Tip"])
+    bpy.ops.object.mode_set(mode="OBJECT")
+    adapter.apply(second, {topic}, free)
+    assert topic in adapter.pending_parents and not prop.parent
+    adapter.apply(second, {"rig/Rig"}, free)
+    assert not adapter.pending_parents and prop.parent == arm
+    verify(second, second_world)
+    print("Deferred bone parent restored after the rig arrived")
+    bpy.data.objects.remove(prop, do_unlink=True)
+    data = arm.data
+    bpy.data.objects.remove(arm, do_unlink=True)
+    bpy.data.armatures.remove(data)
+    bpy.context.view_layer.objects.active = bpy.data.objects["Cube"]
+    print("Bone attachments, inverse transforms, invalid targets, cycles and removal passed")
+
+
 def test_registration():
     import socket
     settings = bpy.context.window_manager.blend_together
@@ -84,6 +181,7 @@ def test_registration():
 blend_together.register()
 try:
     test_scene()
+    test_bone_parenting()
     test_registration()
 finally:
     blend_together.unregister()

@@ -7,6 +7,7 @@ import sys
 import time
 
 import bpy
+from mathutils import Matrix
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import blend_together
@@ -53,6 +54,13 @@ def seed(cube):
     arm.data.name = "Performer data"
     arm.data.bones[0].name = "Root"
     arm.pose.bones["Root"].location.x = 0.25
+    prop = bpy.data.objects.new("Microphone", None)
+    bpy.context.scene.collection.objects.link(prop)
+    prop.parent = arm
+    prop.parent_type = "BONE"
+    prop.parent_bone = "Root"
+    prop.matrix_parent_inverse = Matrix.Translation((-0.125, 0.25, 0.5))
+    prop.location = (2, 1, 0.5)
     group = cube.vertex_groups.new(name="Root")
     group.add([0, 1], 0.75, "REPLACE")
     cube.modifiers.new("Deform", "ARMATURE").object = arm
@@ -81,7 +89,19 @@ def curve(cube):
     return animation._channels(cube).fcurves.find("location", index=0)
 
 
+def verify_attachment():
+    arm = bpy.data.objects["Performer"]
+    prop = bpy.data.objects["Microphone"]
+    bone = arm.pose.bones["Root"]
+    assert prop.parent == arm and prop.parent_type == "BONE" and prop.parent_bone == bone.name
+    inverse = Matrix.Translation((-0.125, 0.25, 0.5))
+    assert prop.matrix_parent_inverse == inverse
+    expected = arm.matrix_world @ bone.matrix @ Matrix.Translation((0, bone.length, 0))
+    assert prop.matrix_world == expected @ inverse @ prop.matrix_basis
+
+
 def verify(cube):
+    verify_attachment()
     arm = bpy.data.objects["Performer"]
     assert arm.type == "ARMATURE" and len(arm.data.bones) == 1
     assert arm.pose.bones["Root"].location.x == 0.25
@@ -140,6 +160,34 @@ def run():
         until("host paint reply", lambda: painted(cube).pixels[1] == 1)
         signal("confirmed")
     assert edited(cube)
+    verify_attachment()
+    signal("pose-ready")
+    wait("pose-ready")
+    prop = bpy.data.objects["Microphone"]
+    if not host:
+        prop.parent = None
+        prop.location = (-4, -3, 0.25)
+        bpy.context.view_layer.update()
+        wait("detached")
+    else:
+        until("detach prop", lambda: prop.parent is None and prop.location.x == -4)
+        signal("detached")
+    assert tuple(prop.matrix_world.translation) == (-4, -3, 0.25)
+    assert prop.parent_type == "OBJECT" and not prop.parent_bone
+    signal("free")
+    wait("free")
+    if host:
+        prop.parent = bpy.data.objects["Performer"]
+        prop.parent_type = "BONE"
+        prop.parent_bone = "Root"
+        prop.matrix_parent_inverse = Matrix.Translation((-0.125, 0.25, 0.5))
+        bpy.context.view_layer.update()
+        wait("attached")
+    else:
+        until("reattach prop", lambda: prop.parent_type == "BONE")
+        signal("attached")
+    verify_attachment()
+    print(role, "Live bone attachment on join, pose change and detachment passed", flush=True)
     assert painted(cube).pixels[0] == 1 and painted(cube).pixels[1] == 1
     assert not session.replica.conflicts, session.replica.conflicts
     signal("ok")
