@@ -104,7 +104,7 @@ class EditBuffer:
         self.target = self.uid = self.name = None
 
 
-def capture(data, previous=None, *, buffer=None):
+def capture(data, previous=None, *, buffer=None, on_structure=None):
     """Read an edit mesh without changing selection, mode or the base data."""
     bm = _editor(data)
     same_counts = previous and previous["topology"]["counts"][:3] == [
@@ -112,7 +112,7 @@ def capture(data, previous=None, *, buffer=None):
     _check(data, bm, previous if same_counts else None)
     if data.shape_keys:
         from . import editstructure
-        return editstructure.capture(data, bm, previous)
+        return editstructure.capture(data, bm, previous, on_structure=on_structure)
     scratch = buffer.acquire() if buffer is not None else bpy.data.meshes.new(".BlendTogether-edit")
     try:
         # Export directly to a separate, unowned mesh. Do not construct a
@@ -120,7 +120,10 @@ def capture(data, previous=None, *, buffer=None):
         bm.to_mesh(scratch)
         if same_counts and len(scratch.loops) != previous["topology"]["counts"][3]:
             _check(data, bm)
-        return mesh.capture(scratch, previous, owner_index={})
+        state = mesh.capture(scratch, previous, owner_index={})
+        if on_structure and previous and previous["topology"] != state["topology"]:
+            on_structure(scratch)
+        return state
     finally:
         if buffer is None:
             bpy.data.meshes.remove(scratch, do_unlink=False)

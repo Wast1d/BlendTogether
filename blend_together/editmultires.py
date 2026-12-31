@@ -78,7 +78,13 @@ def _snapshot(obj, bm):
 
 def capture(obj, previous=None):
     bm, mod = _check(obj)
-    with _snapshot(obj, bm) as data, sculpt.temporary(data, remove=False) as proxy:
+    with _snapshot(obj, bm) as data:
+        return capture_snapshot(data, mod, previous)
+
+
+def capture_snapshot(data, mod, previous):
+    """Sample grids from the same private export as the cage and keys."""
+    with sculpt.temporary(data, remove=False) as proxy:
         sculpt._check(proxy, mod.total_levels)
         clone = sculpt._clone(proxy, mod)
         for key in sculpt.LEVELS:

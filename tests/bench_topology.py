@@ -46,6 +46,51 @@ def branch(original, previous, sign):
     return obj, sample(obj, previous)
 
 
+def measure_capture(obj, detail):
+    """Time one dirty geometry sample, including the other protected topics."""
+    from statistics import median
+    from blend_together import scene
+
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_mode(type="FACE")
+    bpy.ops.mesh.select_all(action="DESELECT")
+    adapter = scene.Scene(bpy.context.scene)
+    before = adapter.capture({}, full=True)
+    assert not adapter.warnings, adapter.warnings
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.faces.ensure_lookup_table()
+    bm.faces[0].select_set(True)
+    bm.faces.active = bm.faces[0]
+    bmesh.update_edit_mesh(obj.data)
+    assert bpy.ops.mesh.extrude_region_move(
+        TRANSFORM_OT_translate={"value": (0, 0, 1)}) == {"FINISHED"}
+    bpy.context.view_layer.update()
+    geometry = "mesh/" + obj.data.name
+    weights = "skin/" + obj.name
+    relief = "multires/" + obj.name
+    expected = adapter.capture(before, full=True)
+    n = expected[geometry]["topology"]["counts"][0]
+    assert n == before[geometry]["topology"]["counts"][0] + 4
+    assert expected[weights]["group/Skin"][1] == n
+    if detail:
+        assert expected[relief]["topology"][0] == expected[weights]["layout"]
+    times = []
+    for _ in range(6):
+        adapter.dirty.add(obj.data.name)
+        adapter.next_audit = float("inf")
+        start = time.perf_counter()
+        actual = adapter.capture(before, rolling=True)
+        times.append((time.perf_counter() - start) * 1000)
+        assert not adapter.warnings, adapter.warnings
+        for key in (geometry, weights, relief):
+            assert actual.get(key) == expected.get(key)
+    assert obj.mode == "EDIT"
+    adapter.edit_buffer.clear()
+    bpy.ops.object.mode_set(mode="OBJECT")
+    print("Cage sample", root.name, n, "vertices, Multires", detail,
+          "median ms", round(median(times[1:]), 1), "samples", [round(n, 1) for n in times[1:]])
+
+
 def run(cuts, detail):
     assert bpy.app.background and not bpy.data.filepath
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=cuts, y_subdivisions=cuts, size=6)
@@ -61,6 +106,8 @@ def run(cuts, detail):
     count = len(obj.data.vertices)
     smile.data[count // 2].co.z = 0.125
     obj.vertex_groups.new(name="Skin").add(list(range(count)), 0.375, "REPLACE")
+    if "--capture" in args:
+        return measure_capture(obj, detail)
     base = {KEY: mesh.capture(obj.data), SKIN: rig.capture_skin(obj)}
     if detail:
         base[DETAIL] = sculpt.capture(obj)

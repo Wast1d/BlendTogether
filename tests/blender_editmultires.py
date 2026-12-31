@@ -31,7 +31,10 @@ def run():
     sculpt.reshape(obj, mod, surface)
     mod.levels = 1
     base = sculpt.capture(obj)
-    sculpt.apply(target, base)
+    from unittest.mock import patch
+    with patch.object(sculpt, "_coords", wraps=sculpt._coords) as read_surface:
+        assert sculpt._apply(target, base, verify=True)
+        assert read_surface.call_count == 2  # once before reshape, once to verify.
     unchanged(sculpt.capture(target, base), base)
     # A remote sculptor changes two details while we change our base cage.
     other = sculpt.modifier(target)
@@ -192,5 +195,76 @@ def combined():
     print("Combined Multires, shape keys and vertex weights passed")
 
 
+def structural_capture(keyed):
+    """An extrusion must never travel with the previous displacement layout."""
+    from unittest.mock import patch
+    from blend_together import scene, editmesh, editweights
+
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    obj = bpy.context.object
+    mod = obj.modifiers.new("Detail", "MULTIRES")
+    assert bpy.ops.object.multires_subdivide(modifier=mod.name) == {"FINISHED"}
+    surface = sculpt._coords(obj)
+    surface[0, 0] += 0.125
+    sculpt.reshape(obj, mod, surface)
+    if keyed:
+        obj.shape_key_add(name="Basis")
+        smile = obj.shape_key_add(name="Smile")
+        smile.data[1].co.x += 0.25
+    obj.vertex_groups.new(name="Skin").add(list(range(8)), 0.5, "REPLACE")
+    bpy.ops.object.mode_set(mode="EDIT")
+    adapter = scene.Scene(bpy.context.scene)
+    base = adapter.capture({}, full=True)
+    geometry, detail, skin = "mesh/Cube", "multires/Cube", "skin/Cube"
+    assert not adapter.warnings, adapter.warnings
+    bpy.ops.mesh.select_mode(type="FACE")
+    bpy.ops.mesh.select_all(action="DESELECT")
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.faces.ensure_lookup_table()
+    face = bm.faces[0]
+    face.select_set(True)
+    bm.faces.active = face
+    bmesh.update_edit_mesh(obj.data)
+    assert bpy.ops.mesh.extrude_region_move(
+        TRANSFORM_OT_translate={"value": (0, 0, 1)}) == {"FINISHED"}
+    bpy.context.view_layer.update()
+    assert len(bm.verts) == 12
+    expected = adapter.capture(base, full=True)
+    assert expected[detail]["topology"][0] == expected[skin]["layout"]
+    for dirty in (False, True):
+        # Both a targeted sample before a notification and a dirty event
+        # can arrive between rolling audits.
+        adapter.next_audit = float("inf")
+        if dirty:
+            adapter.dirty.add(obj.data.name)
+        with (patch.object(editmesh, "capture", wraps=editmesh.capture) as read_geometry,
+              patch.object(editweights, "capture", wraps=editweights.capture) as read_weights,
+              patch.object(editmultires, "_snapshot", wraps=editmultires._snapshot) as snapshot):
+            state = adapter.capture(base, topics={geometry})
+        assert state[geometry] == expected[geometry] and state[skin] == expected[skin]
+        print("Edit cage", dirty, "reads", read_geometry.call_count,
+              read_weights.call_count, snapshot.call_count, "coherent",
+              state[detail]["topology"][0] == state[skin]["layout"], flush=True)
+        assert state[detail] == expected[detail]
+        assert read_geometry.call_count == read_weights.call_count == 1
+        assert snapshot.call_count == int(keyed)  # plain cages reuse the session buffer
+        assert obj.mode == "EDIT" and not adapter.warnings
+    # A failed grid export must hold back the entire structural change.
+    with patch.object(editmultires, "capture_snapshot", side_effect=ValueError("test grid failure")):
+        adapter.dirty.add(obj.data.name)
+        held = adapter.capture(base)
+        assert all(held[key] == base[key] for key in (geometry, skin, detail))
+        assert geometry in adapter.warnings
+    adapter.dirty.add(obj.data.name)
+    retry = adapter.capture(base)
+    assert all(retry[key] == expected[key] for key in (geometry, skin, detail))
+    assert not adapter.warnings
+    bpy.ops.object.mode_set(mode="OBJECT")
+    adapter.edit_buffer.clear()
+    print("Atomic Multires topology sampling passed")
+
+
 run()
 combined()
+structural_capture(False)
+structural_capture(True)

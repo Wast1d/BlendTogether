@@ -250,7 +250,7 @@ class Scene:
                     else:
                         keep(key)
                 multires = sculpt.modifier(obj)
-                if multires:
+                if multires and detail not in result:
                     old = previous.get(detail)
                     # In Edit Mode the user moves the cage. A sculpt brush
                     # cannot touch the grids until the mode changes. Reuse
@@ -302,8 +302,28 @@ class Scene:
                 return obj
         return None
 
+    def _read_edit(self, data, owner, previous):
+        """Read a changed cage and its native grids before releasing the export."""
+        from . import editmultires
+        topic = "mesh/" + data.name
+        sample = {}
+
+        def detail(snapshot):
+            if not owner:
+                return
+            obj = self.lookup("object/" + owner, previous)
+            if obj and obj.data == data and sculpt.modifier(obj):
+                key = "multires/" + owner
+                _, mod = editmultires._check(obj)
+                sample[key] = editmultires.capture_snapshot(snapshot, mod, previous.get(key))
+
+        sample[topic] = editmesh.capture(data, previous.get(topic), buffer=self.edit_buffer,
+                                         on_structure=detail)
+        return sample
+
     def motion(self, previous, topics=(), dragging=False):
         # Only read existing data. Blender owns the live edit cage during a drag.
+        self.scene()  # Validate the scene even if no object lookup is needed.
         keys = self.moved.union(topics)
         sample = self.preview_tick
         self.preview_tick = sample + 1 if dragging else 0
@@ -347,9 +367,17 @@ class Scene:
                     continue
                 try:
                     if data.is_editmode:
-                        value = (live.preview(data, old, sample) if dragging else
-                                 editmesh.capture(data, old, buffer=self.edit_buffer))
                         owner = self.edit_owners.get(data.name)
+                        if dragging:
+                            value = live.preview(data, old, sample)
+                        else:
+                            incoming = self._read_edit(data, owner, previous)
+                            value = incoming[key]
+                            if value["topology"] != old["topology"]:
+                                # A targeted read can arrive before Blender's
+                                # dirty notification. Never return new indices
+                                # with the previous weights or displacement.
+                                return self._scan(previous, force=True, prepared=incoming)
                         if not dragging and owner:
                             obj = self.lookup("object/" + owner, previous)
                             skin = "skin/" + owner
@@ -368,6 +396,9 @@ class Scene:
                                     self.warnings[skin] = str(exc)
                     elif not dragging:
                         value = mesh.capture(data, old)
+                        if value["topology"] != old["topology"]:
+                            self.dirty.add(data.name)
+                            return self._scan(previous, force=True)
                     else:
                         continue
                     self.warnings.pop(key, None)
@@ -449,7 +480,6 @@ class Scene:
         return True
 
     def capture(self, previous, full=False, force=False, topics=(), *, rolling=False):
-        scene = self.scene()
         now = time.monotonic()
         if (previous and not full and not force and not self.rescan
                 and not self.pending_sculpts and now < self.next_audit):
@@ -464,12 +494,14 @@ class Scene:
                             [m.name if m else "" for m in data.materials] for n in self.dirty)):
                 keys = set(topics) | {"mesh/" + n for n in self.dirty}
                 sample = self.motion(previous, keys)
-                if not any(previous["mesh/" + name]["topology"] != sample["mesh/" + name]["topology"]
-                           for name in self.dirty):
-                    self.refresh.clear()
-                    self.dirty.clear()
-                    return sample
-                # A connectivity edit also needs the matching Multires grids.
+                self.refresh.clear()
+                self.dirty.clear()
+                return sample
+        return self._scan(previous, full, force, rolling)
+
+    def _scan(self, previous, full=False, force=False, rolling=False, prepared=None):
+        scene = self.scene()
+        now = time.monotonic()
         # Sample one fifth of untouched Object Mode meshes per timer audit.
         # An explicit snapshot still walks every mesh. Geometry notifications,
         # remote edits, mode changes and new objects always take priority.
@@ -583,8 +615,10 @@ class Scene:
                     if (full or force or data.name in self.dirty or data.name not in self.edit_meshes
                             or topic in old_warnings):
                         try:
-                            result[topic] = editmesh.capture(data, previous.get(topic),
-                                                             buffer=self.edit_buffer)
+                            if prepared and topic in prepared:
+                                result.update(prepared)
+                            else:
+                                result.update(self._read_edit(data, name, previous))
                             result[slots] = {"names": [m.name if m else "" for m in data.materials]}
                         except (ValueError, RuntimeError, TypeError) as exc:
                             self.warnings[topic] = str(exc)

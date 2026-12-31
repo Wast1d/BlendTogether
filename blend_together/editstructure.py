@@ -30,7 +30,7 @@ def _check_basis(state):
             raise ValueError("Base mesh and basis positions disagree")
 
 
-def capture(data, bm, previous=None):
+def capture(data, bm, previous=None, *, on_structure=None):
     """Export the active cage and its relative keys in canonical Object Mode space."""
     if not bm.is_wrapped or not data.is_editmode or not bm.is_valid:
         raise ValueError("Expected a live edit mesh")
@@ -42,6 +42,8 @@ def capture(data, bm, previous=None):
         if matched and previous["topology"]["counts"][3] != len(snapshot.loops):
             editmesh._check(data, bm)
         state = mesh.capture(snapshot, previous, owner_index={})
+        if on_structure and previous and previous["topology"] != state["topology"]:
+            on_structure(snapshot)
     if state["shape_layout"] != list(bm.verts.layers.shape.keys()) or (
             previous and state["shape_layout"] != previous["shape_layout"]):
         raise ValueError("Changing shape key layout requires Object Mode")

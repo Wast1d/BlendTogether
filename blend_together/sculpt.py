@@ -234,6 +234,11 @@ def reshape(obj, mod, positions):
         raise ValueError("Return to Object Mode for Multires changes")
     if _coords(obj).shape != positions.shape:
         raise ValueError("Multires surface has different vertex count")
+    _reshape_checked(obj, mod, positions)
+
+
+def _reshape_checked(obj, mod, positions):
+    """Write immediately after checking the evaluated surface dimensions."""
     with temporary(bpy.data.meshes.new(".BlendTogether-high")) as source:
         source.data.vertices.add(len(positions))
         source.data.vertices.foreach_set("co", positions.ravel())
@@ -324,7 +329,9 @@ def _apply(obj, state, *, verify=False):
                 raise ValueError("Multires surface has different vertex count")
             if not _close_surface(surface, points, rtol=5e-7, atol=2e-7):
                 del surface
-                reshape(obj, mod, points)
+                # The current evaluated surface was just checked above.
+                # Reading every coordinate again costs a full dense buffer.
+                _reshape_checked(obj, mod, points)
                 if verify:
                     _verify_surface(obj, points)
                 return True
@@ -337,6 +344,9 @@ def _apply(obj, state, *, verify=False):
         if obj.data.shape_keys:
             obj.active_shape_key_index = active
             obj.show_only_shape_key = pinned
-        mod.show_viewport = shown
+        if mod.show_viewport != shown:
+            mod.show_viewport = shown
         for k in LEVELS:
-            setattr(mod, k, min(settings[k], mod.total_levels))
+            desired = min(settings[k], mod.total_levels)
+            if getattr(mod, k) != desired:
+                setattr(mod, k, desired)
