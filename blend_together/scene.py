@@ -9,7 +9,7 @@ import bpy
 from mathutils import Matrix
 
 from . import animation, curves, editmesh, lattice, mesh, rig, sculpt, shaders, textures
-from . import live, nodegroups, physics, shared
+from . import editweights, live, nodegroups, physics, shared
 from .modifiers import apply_modifiers, capture_modifiers
 
 if bpy.app.version < (4, 3, 0):
@@ -97,6 +97,9 @@ class Scene:
         self.refresh = set()
         self.pending_sculpts = set()
         self.edit_meshes = set()
+        self.edit_buffer = editmesh.EditBuffer()
+        self.edit_owners = {}
+        self.preview_tick = 0
         self.recoveries = {}
         self.audit_index = 0
         self.next_images = self.next_surface = 0
@@ -215,20 +218,38 @@ class Scene:
                 sample("physics/" + name, physics.capture, obj)
                 action("keys", name, obj.data.shape_keys)
                 key, detail = "skin/" + name, "multires/" + name
-                if obj.data.is_editmode or obj.use_dynamic_topology_sculpting:
+                geometry = "mesh/" + obj.data.name
+                if (obj.use_dynamic_topology_sculpting or obj.data.is_editmode and
+                        (geometry in self.warnings or geometry not in result)):
                     keep(key)
                     keep(detail)
                     continue
-                if obj.vertex_groups or any(m.type == "ARMATURE" for m in obj.modifiers):
+                if obj.data.is_editmode:
+                    if (obj.vertex_groups or key in previous or key in self.refresh
+                            or any(m.type == "ARMATURE" for m in obj.modifiers)):
+                        if full or key not in previous or key in self.refresh or obj.data.name in self.dirty:
+                            sample(key, lambda ob: editweights.capture(ob, result[geometry]), obj)
+                        else:
+                            keep(key)
+                elif obj.vertex_groups or any(m.type == "ARMATURE" for m in obj.modifiers):
                     if (full or key not in previous or key in self.refresh or
                             obj.data.name in self.dirty or obj.mode == "WEIGHT_PAINT"):
                         sample(key, rig.capture_skin, obj)
                     else:
                         keep(key)
-                if sculpt.modifier(obj):
-                    if (full or detail not in previous or detail in self.refresh or
-                            now >= self.next_surface and (obj.mode == "SCULPT" or obj.data.name in self.dirty)):
-                        sample(detail, sculpt.capture, obj)
+                multires = sculpt.modifier(obj)
+                if multires:
+                    old = previous.get(detail)
+                    # In Edit Mode the user moves the cage. A sculpt brush
+                    # cannot touch the grids until the mode changes. Reuse
+                    # them between actual detail or modifier updates.
+                    refresh = (not old or detail in self.refresh or
+                               old["name"] != multires.name or old["topology"][1] != multires.total_levels or
+                               any(getattr(multires, k, None) != v for k, v in old["settings"].items()))
+                    if (refresh or not obj.data.is_editmode and
+                            (full or now >= self.next_surface and
+                             (obj.mode == "SCULPT" or obj.data.name in self.dirty))):
+                        sample(detail, lambda ob: sculpt.capture(ob, old), obj)
                     else:
                         keep(detail)
         if now >= self.next_surface:
@@ -266,6 +287,8 @@ class Scene:
     def motion(self, previous, topics=(), dragging=False):
         # Only read existing data. Blender owns the live edit cage during a drag.
         keys = self.moved.union(topics)
+        sample = self.preview_tick
+        self.preview_tick = sample + 1 if dragging else 0
         self.moved.clear()
         active = bpy.context.view_layer.objects.active
         selected = getattr(bpy.context, "selected_objects", None) if dragging else None
@@ -306,7 +329,25 @@ class Scene:
                     continue
                 try:
                     if data.is_editmode:
-                        value = live.preview(data, old) if dragging else editmesh.capture(data, old)
+                        value = (live.preview(data, old, sample) if dragging else
+                                 editmesh.capture(data, old, buffer=self.edit_buffer))
+                        owner = self.edit_owners.get(data.name)
+                        if not dragging and owner:
+                            obj = self.lookup("object/" + owner, previous)
+                            skin = "skin/" + owner
+                            if obj and (obj.vertex_groups or skin in previous):
+                                try:
+                                    weights = editweights.capture(obj, value)
+                                    self.warnings.pop(skin, None)
+                                    if weights != previous.get(skin):
+                                        if result is previous:
+                                            result = previous.copy()
+                                        if weights is None:
+                                            result.pop(skin, None)
+                                        else:
+                                            result[skin] = weights
+                                except APPLY_ERRORS as exc:
+                                    self.warnings[skin] = str(exc)
                     elif not dragging:
                         value = mesh.capture(data, old)
                     else:
@@ -335,6 +376,22 @@ class Scene:
                 result = previous.copy()
             result[key] = value
         return result
+
+    def readback(self, state, touched, previous):
+        # A plain BMesh point assignment is exact float32. Re-exporting the
+        # whole cage here would double the cost of each remote point edit.
+        # All structural, keyed and attribute changes still use a full readback.
+        exact = {}
+        for key in touched:
+            if key.startswith("mesh/") and key not in self.failures:
+                old, new = previous[key], state[key]
+                if (not new.get("shape_layout") and old.keys() == new.keys()
+                        and all(k.startswith("p:") or v == old[k] for k, v in new.items())):
+                    data = bpy.data.meshes.get(key[5:])
+                    if data and data.is_editmode:
+                        exact[key] = new
+        current = self.motion(previous, touched - exact.keys())
+        return {**current, **exact} if exact else current
 
     def apply_motion(self, state, touched, previous):
         # A move never needs to recreate a modifier, reparent or relink an object.
@@ -397,7 +454,7 @@ class Scene:
         # remote edits, mode changes and new objects always take priority.
         if rolling and previous and (full or now >= self.next_audit):
             names = [k[5:] for k in previous if k.startswith("mesh/")]
-            self.dirty.update(names[self.audit_index::5])
+            self.dirty.update(n for n in names[self.audit_index::5] if n not in self.edit_meshes)
             self.audit_index = (self.audit_index + 1) % 5
         if not rolling or full or now >= self.next_audit:
             self.next_audit = now + 0.6
@@ -500,10 +557,13 @@ class Scene:
                         self.warnings[topic] = "Publish Dyntopo to send this sculpt"
                         continue
                     editing.add(data.name)
+                    if data.name not in self.edit_meshes and sculpt.modifier(obj):
+                        self.refresh.add("multires/" + name)
                     if (full or force or data.name in self.dirty or data.name not in self.edit_meshes
                             or topic in old_warnings):
                         try:
-                            result[topic] = editmesh.capture(data, previous.get(topic))
+                            result[topic] = editmesh.capture(data, previous.get(topic),
+                                                             buffer=self.edit_buffer)
                             result[slots] = {"names": [m.name if m else "" for m in data.materials]}
                         except (ValueError, RuntimeError, TypeError) as exc:
                             self.warnings[topic] = str(exc)
@@ -540,7 +600,11 @@ class Scene:
                 self.warnings[topic] = str(exc)
                 if topic in previous:
                     result[topic] = previous[topic]
+        if not editing:
+            self.edit_buffer.clear()
         self.edit_meshes = editing
+        self.edit_owners = {ob.data.name: key for key, ob in objects.items()
+                            if ob.type == "MESH" and ob.data.name in editing}
         self.capture_extras(result, previous, objects, materials, groups, full)
         self.dirty.clear()
         return result
@@ -815,7 +879,11 @@ class Scene:
                         if key in objects:
                             target = objects[key]
                             if phase == "skin":
-                                rig.apply_skin(target, values)
+                                if target.data.is_editmode:
+                                    editweights.apply(target, values, previous.get(topic),
+                                                      previous.get("mesh/" + target.data.name))
+                                else:
+                                    rig.apply_skin(target, values)
                             elif phase == "multires":
                                 sculpt.apply(target, values)
                             elif values is not None:

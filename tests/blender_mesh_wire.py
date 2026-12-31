@@ -9,7 +9,7 @@ import bpy
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from blend_together import layerwire, mesh, relay, sync, wire
+from blend_together import layerwire, mesh, relay, rig, sync, wire
 
 TOPIC = "mesh/Board"
 
@@ -112,4 +112,34 @@ def accept_motion(room, sender):
     return update
 
 
+def weights():
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=255, y_subdivisions=255)
+    obj = bpy.context.object
+    group = obj.vertex_groups.new(name="Left:arm")
+    group.add(list(range(65536)), 0.75, "REPLACE")
+    topic = "skin/" + obj.name
+    first = {topic: rig.capture_skin(obj)}
+    room = relay.Room("weights")
+    sender = client(room, "sender")
+    sender.observe({}, first)
+    accept(room, sender, sender.outgoing())
+    remote = client(room, "receiver")
+    group.add([65000], 0.25, "REPLACE")
+    second = {topic: rig.capture_skin(obj)}
+    sender.observe(first, second)
+    delta = sender.outgoing()
+    assert set(delta["changes"][topic]) == {"q:126:Left:arm"}
+    with patch.object(layerwire, "_whole", {}):
+        remote.receive(accept(room, sender, delta))
+    assert remote.server == second
+    print("Weight update bytes", len(wire.encode(delta)), "full group bytes",
+          len(first[topic]["group/Left:arm"][2]))
+    group.remove(list(range(504, 65536)))
+    for current in ({topic: rig.capture_skin(obj)}, {}):
+        sender.observe(sender.server, current)
+        remote.receive(accept(room, sender, sender.outgoing()))
+        assert remote.server == current == client(room, "late").server
+
+
 run()
+weights()

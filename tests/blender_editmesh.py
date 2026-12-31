@@ -233,8 +233,9 @@ def run():
     bpy.ops.object.mode_set(mode="OBJECT")
     data.attributes.remove(data.attributes["Local"])
     ob.shape_key_add(name="Basis")
+    keyed = mesh.capture(data)
     bpy.ops.object.mode_set(mode="EDIT")
-    rejected(data)
+    assert editmesh.capture(data, keyed) == keyed
     bpy.ops.object.mode_set(mode="OBJECT")
     assert set(bpy.data.meshes) == datablocks
     print("Edit mesh publishing tests passed")

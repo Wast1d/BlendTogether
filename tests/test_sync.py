@@ -33,6 +33,36 @@ class ReplicaTests(unittest.TestCase):
         self.assertEqual(sync.merge("notes/Notes", base, shortened, right, conflicts, None), right)
         self.assertEqual(conflicts, {"notes/Notes"})
 
+    def test_offline_changes_and_lost_ack(self):
+        first = {"material/Stone": {"color": "blue", "rough": 1}}
+        last = {"material/Stone": {"color": "red", "rough": 1}}
+        self.rep.observe(self.initial, first)
+        sent = self.rep.outgoing()
+        self.rep.observe(first, last)
+        fresh = {"material/Stone": {"color": "blue", "rough": 0.25}}
+        changed = self.rep.resume(dict(client="new", revision=9, state=fresh, receipt=[sent["seq"], 8]))
+        self.assertEqual(changed, {"material/Stone"})
+        self.assertFalse(self.rep.conflicts)
+        self.assertEqual(self.rep.wanted["material/Stone"], {"color": "red", "rough": 0.25})
+        retry = self.rep.outgoing()
+        self.assertEqual(retry["changes"], {"material/Stone": {"color": "red"}})
+        self.rep.receive(dict(type="ack", seq=retry["seq"], revision=10))
+        self.assertEqual(self.rep.server, self.rep.wanted)
+        self.assertFalse(self.rep.pending)
+
+    def test_disconnect_before_delivery_and_reject_invalid_acks(self):
+        self.rep.observe(self.initial, {})
+        packet = self.rep.outgoing()
+        with self.assertRaises(ValueError):
+            self.rep.receive(dict(type="ack", seq=packet["seq"]+1, revision=8))
+        with self.assertRaises(ValueError):
+            self.rep.resume(dict(client="new", revision=6, state={}))
+        self.rep.resume(dict(client="new", revision=7, state=self.initial))
+        retry = self.rep.outgoing()
+        self.assertEqual(retry["drop"], ["material/Stone"])
+        self.rep.receive(dict(type="ack", seq=retry["seq"], revision=8))
+        self.assertEqual(self.rep.server, {})
+
     def test_roundtrip(self):
         for state in ({}, {"a": {}}, {"material/Stone": {"a": None}}, self.initial):
             self.assertEqual(sync.updated(self.initial, sync.difference(self.initial, state)), state)

@@ -102,6 +102,10 @@ class Session:
         self.adapter = scene.Scene(bpy.context.scene, share_textures, share_render=share_render,
                                    share_timeline=share_timeline, share_notes=share_notes)
         self.room_key = None
+        self.reconnecting = 0
+        self.resume_at = self.next_ping = 0
+        self.ping_id = 0
+        self.ping_at = self.latency = None
         self.awaiting_seed = False
         self.last_frame = bpy.context.scene.frame_current_final
         self.interval = interval
@@ -128,6 +132,7 @@ class Session:
         self.host = Host(self.ip, port, token, tls) if host else None
 
     def close(self):
+        self.adapter.edit_buffer.clear()
         if self.room_key and self.replica and self.replica.revision:
             _REJOIN[self.room_key] = (
                 self.adapter.ids.copy(), self.adapter.unlinked.copy(),
@@ -147,7 +152,7 @@ class Session:
         # Acknowledgements should neither force a full sample nor postpone
         # the next one. Coalesce newer local edits behind one in-flight patch.
         if (self.replica and not force and now < self.next_capture and
-                all(m["type"] == "retry" or (m["type"] == "patch" and
+                all(m["type"] in ("retry", "ack") or (m["type"] == "patch" and
                     m["client"] == self.replica.client) for m in messages)):
             for msg in messages:
                 self.acknowledge_physics(msg)
@@ -157,7 +162,8 @@ class Session:
         touched = set()
         # Read before applying incoming updates. Only sample motion during a
         # transform, then reconcile any remote edits after confirm or cancel.
-        full = not dragging and now >= self.next_full
+        restoring = bool(self.reconnecting and messages and messages[0]["type"] == "welcome")
+        full = not dragging and (restoring or now >= self.next_full)
         if self.replica and self.awaiting_seed:
             if not any(m["type"] == "patch" for m in messages):
                 self.next_capture = now + self.interval
@@ -184,7 +190,7 @@ class Session:
             else:
                 self.adapter.dirty.update(k[5:] for k in self.deferred if k.startswith("mesh/"))
                 self.adapter.refresh.update(self.deferred)
-                current = self.adapter.capture(self.observed, full=full, topics=motion, rolling=True,
+                current = self.adapter.capture(self.observed, full=full, topics=motion, rolling=not restoring,
                                                force=force or (frame != self.last_frame and
                                                                any(k.startswith("anim/") for k in self.observed)))
             # Timeline evaluation isn't a new edit to every animated transform.
@@ -250,7 +256,19 @@ class Session:
             kind = msg["type"]
             if kind == "welcome":
                 if self.replica:
-                    raise ValueError("Duplicate welcome")
+                    if not restoring or msg is not messages[0]:
+                        raise ValueError("Duplicate welcome")
+                    if self.room_key != (self.adapter.uid, msg.get("room")):
+                        raise ValueError("Room changed. Rejoin explicitly.")
+                    if self.replica.waiting and msg.get("receipt") == [self.replica.waiting,
+                                                                       self.replica.revision + 1]:
+                        self.acknowledge_physics({"type": "ack"})
+                    touched.update(self.replica.resume(msg))
+                    self.reconnecting = 0
+                    self.next_ping = 0
+                    if not self.peers:
+                        self.peers = msg["peers"]
+                    continue
                 self.replica = sync.Replica(msg, mesh)
                 if not self.peers:
                     self.peers = msg["peers"]
@@ -268,7 +286,7 @@ class Session:
                         self.replica.observe({}, self.observed)
                 else:
                     touched.update(self.replica.server)
-            elif kind in ("retry", "patch"):
+            elif kind in ("retry", "patch", "ack"):
                 self.awaiting_seed = False
                 self.acknowledge_physics(msg)
                 touched.update(self.replica.receive(msg))
@@ -280,22 +298,39 @@ class Session:
                 touched.remove(key)
         # Save at most one local base mesh per affected topic in this
         # session. A recovery data-block stays out of all scene collections.
-        for topic in touched & self.replica.recovery.keys():
-            fields = self.replica.recovery.pop(topic)
+        recover = {k: self.replica.recovery.pop(k) for k in touched & self.replica.recovery.keys()}
+        for key in recover:
+            if key.startswith("skin/"):
+                name = self.observed.get("object/" + key[5:], {}).get("data")
+                if not name or "mesh/" + name not in self.observed:
+                    continue
+                topic, weights = "mesh/" + name, recover[key]
+            else:
+                topic = key
+                owner = self.adapter.edit_owners.get(key[5:])
+                skin = "skin/" + owner if owner else ""
+                weights = recover.get(skin, self.observed.get(skin))
             if topic not in self.adapter.recoveries:
                 try:
-                    self.adapter.recoveries[topic] = scene.live.backup(topic[5:], fields)
+                    fields = recover.get(topic, self.observed.get(topic))
+                    self.adapter.recoveries[topic] = scene.live.backup(topic[5:], fields, weights)
                 except scene.APPLY_ERRORS as exc:
                     self.adapter.failures["recovery/" + topic] = str(exc)
         if touched and self.adapter.apply_motion(self.replica.wanted, touched, self.observed):
-            self.observed = self.adapter.motion(self.observed, touched)
+            self.observed = self.adapter.readback(self.replica.wanted, touched, self.observed)
         elif touched:
             self.adapter.apply(self.replica.wanted, touched, self.observed)
             self.adapter.refresh.update(touched)
             for key in touched:
                 if key.startswith(("mesh/", "slots/")):
                     self.adapter.dirty.add(key.partition("/")[2])
-            self.observed = self.adapter.capture(self.observed)
+            # Preserve the shared Multires reference cage during readback,
+            # including a late join after someone has moved the base mesh.
+            prior = self.observed.copy()
+            for key in touched:
+                if key.startswith("multires/") and key not in self.adapter.failures and key in self.replica.wanted:
+                    prior[key] = self.replica.wanted[key]
+            self.observed = self.adapter.capture(prior)
             self.last_frame = bpy.context.scene.frame_current_final
         self.publish()
         self.next_capture = now + self.interval
@@ -303,6 +338,8 @@ class Session:
             self.next_full = now + 3
 
     def acknowledge_physics(self, msg):
+        if msg["type"] == "ack" and self.replica.submitted:
+            msg = dict(self.replica.submitted, client=self.replica.client)
         if msg["type"] != "patch" or msg["client"] != self.replica.client:
             return
         for topic, fields in msg["changes"].items():
@@ -319,7 +356,7 @@ class Session:
             patch = self.replica.outgoing()
             if patch:
                 self.link.send(patch)
-                self.link.flush()
+                self.flush()
 
     def busy(self, key):
         kind, _, name = key.partition("/")
@@ -346,8 +383,21 @@ class Session:
                     self.observed.get(key, {}).get("topology")):
                 return any(o.data == data and o.mode != "OBJECT" for o in bpy.data.objects)
         if kind in {"rig", "skin", "multires", "physics"}:
-            if kind == "multires" and bpy.context.mode != "OBJECT":
-                return True
+            if kind in {"skin", "multires"}:
+                obj = self.adapter.lookup("object/" + name, self.observed)
+                if obj and obj.type == "MESH" and obj.data.is_editmode:
+                    base = "mesh/" + obj.data.name
+                    prior, wanted = self.observed.get(base), self.replica.wanted.get(base)
+                    if (not prior or not wanted or base in self.adapter.warnings
+                            or prior["topology"] != wanted["topology"]):
+                        return True
+                    state = self.replica.wanted.get(key)
+                    if kind == "skin":
+                        return not scene.editweights.can_apply(obj, state, self.observed.get(key), prior)
+                    from . import editmultires
+                    return not editmultires.can_apply(obj, state)
+                if kind == "multires" and bpy.context.mode != "OBJECT":
+                    return True
             if kind == "rig" and bpy.context.mode != "OBJECT":
                 if self.replica.wanted.get(key, {}).get("rest") != self.observed.get(key, {}).get("rest"):
                     return True
@@ -392,10 +442,37 @@ class Session:
         except ProtocolError:
             sample = {}
         self.link.send(dict(type="presence", object=current[0], mode=current[1], visual=sample))
-        self.link.flush()
+        self.flush()
         self.last_presence = current
         self.last_visual = sample.copy()
         self.next_visual, self.heartbeat = now + 0.04, now + 2.5
+
+    def flush(self):
+        try:
+            self.link.flush()
+        except OSError as exc:
+            self.interrupted(time.monotonic(), exc)
+
+    def interrupted(self, now, exc):
+        # Only a transient I/O failure in an established room is resumable.
+        # Authentication, certificate, protocol and scene errors are terminal.
+        if (isinstance(exc, wire.CertificateError) or not self.room_key or not self.replica
+                or not self.replica.revision or self.reconnecting >= 6):
+            raise exc
+        if self.link:
+            self.link.close()
+        self.link = None
+        self.resume_at = now + min(0.5 * 2**self.reconnecting, 8)
+        self.reconnecting += 1
+        self.inbox.clear()
+        self.backlog = 0
+        self.peers.clear()
+        self.presence.clear()
+        self.visuals.clear()
+        self.visual_at.clear()
+        self.visual_revision += 1
+        self.last_presence = None
+        self.ping_at = self.latency = None
 
     def tick(self):
         now = time.monotonic()
@@ -404,19 +481,33 @@ class Session:
         self.adapter.scene()
         if self.awaiting_seed and now - self.started > 35:
             raise TimeoutError("The first artist did not send the scene. Rejoin to retry.")
-        if not self.replica and now - self.started > 35:
+        if not self.replica and now - (self.link.last_read if self.link else self.started) > 35:
             stage = "starting the relay" if not self.link else "waiting for room data"
             raise TimeoutError(f"Timed out {stage}")
+        if self.reconnecting and now < self.resume_at:
+            return
         if not self.link:
             if self.host and not self.host.ready():
                 return
             version = ".".join(map(str, bpy.app.version[:2]))
             if self.host:
                 self.fingerprint = self.host.fingerprint
-            self.link = wire.Channel(self.ip, self.port, self.name, self.token, version,
-                                     **({"fingerprint": self.fingerprint} if self.fingerprint else {}))
-        messages = self.link.poll()
-        if self.inbox or any(m["type"] in ("welcome", "retry", "patch") for m in messages):
+            resume = (dict(room=self.room_key[1], client=self.replica.client)
+                      if self.reconnecting else None)
+            try:
+                self.link = wire.Channel(self.ip, self.port, self.name, self.token, version,
+                                         self.fingerprint, compact=True, resume=resume)
+            except OSError as exc:
+                return self.interrupted(now, exc)
+        try:
+            messages = self.link.poll()
+            if self.reconnecting and now - self.link.last_read > 35:
+                raise TimeoutError("Timed out resuming the session")
+            if self.ping_at is not None and now - max(self.ping_at, self.link.last_read) > 35:
+                raise TimeoutError("No response from relay")
+        except OSError as exc:
+            return self.interrupted(now, exc)
+        if self.inbox or any(m["type"] in ("welcome", "retry", "patch", "ack") for m in messages):
             self.backlog += self.link.decoded_bytes
             if self.backlog > 128 * 1024**2:
                 raise ConnectionError("Too many pending changes. Rejoin to refresh.")
@@ -424,13 +515,17 @@ class Session:
             kind = msg["type"]
             if kind == "error":
                 raise ConnectionError(msg["message"])
-            if kind == "peers":
+            if kind == "pong":
+                if self.ping_at is not None and msg.get("id") == self.ping_id:
+                    self.latency = round(1000 * (now - self.ping_at))
+                    self.ping_at = None
+            elif kind == "peers":
                 self.peers = msg["peers"]
                 self.presence = {k: v for k, v in self.presence.items() if k in self.peers}
             elif kind == "presence":
                 self.presence[msg["client"]] = (msg["object"], msg["mode"])
                 self.receive_visual(msg["client"], msg.get("visual", {}), now)
-            elif kind in ("welcome", "retry", "patch"):
+            elif kind in ("welcome", "retry", "patch", "ack"):
                 self.inbox.append(msg)
             else:
                 raise ValueError("Unknown relay message")
@@ -441,12 +536,23 @@ class Session:
         paused = wm.is_interface_locked or bpy.app.is_job_running("RENDER")
         if paused:
             self.visual = {}
-        if self.replica and not self.link.pending:
+        if self.reconnecting and not self.inbox:
+            return
+        if self.replica and not self.reconnecting and not self.link.pending:
+            if self.ping_at is None and now >= self.next_ping:
+                self.ping_id += 1
+                self.link.send(dict(type="ping", id=self.ping_id))
+                self.ping_at, self.next_ping = now, now + 5
+                self.flush()
+            if not self.link:
+                return
             self.send_presence(now)
+            if not self.link:
+                return
         if paused:
             return
         dragging, blocked = self.modal_state(wm)
-        if blocked or (dragging and not self.replica):
+        if blocked or (dragging and (not self.replica or self.reconnecting)):
             return
         mode = bpy.context.mode
         finished = self.was_dragging and not dragging

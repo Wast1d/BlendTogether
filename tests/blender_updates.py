@@ -98,4 +98,54 @@ def run():
     print("Dependency notifications, motion cache, audit and invalidation passed")
 
 
+def buffer_lifecycle():
+    import tempfile
+    from blend_together import register, unregister, editmesh
+    from blend_together.session import Session
+
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    register()
+    try:
+        # A session object is enough to exercise all lifecycle callbacks.
+        # No network timer is started by this test.
+        room = ui.active = Session("127.0.0.1", 9045, "test", "unused")
+        adapter = room.adapter
+        cache = adapter.edit_buffer
+        ob = bpy.context.object
+        data = ob.data
+        bpy.ops.object.mode_set(mode="EDIT")
+        old = adapter.capture({}, full=True)
+        assert cache.target and not cache.target.users
+        uid = cache.target.session_uid
+        for _ in range(3):
+            assert editmesh.capture(data, old["mesh/Cube"], buffer=cache) == old["mesh/Cube"]
+            assert cache.target.session_uid == uid
+        # Simulate another tool taking ownership and purging an unused ID.
+        claimed = cache.target
+        claimed.use_fake_user = True
+        assert cache.acquire() != claimed and claimed.use_fake_user
+        bpy.data.meshes.remove(cache.target)
+        assert cache.acquire() and cache.target.session_uid != uid
+        assert ui.clear_edit_buffer in bpy.app.handlers.undo_pre
+        assert ui.clear_edit_buffer in bpy.app.handlers.redo_pre
+        with tempfile.TemporaryDirectory() as work:
+            bpy.context.preferences.filepaths.file_preview_type = "NONE"
+            path = str(Path(work) / "buffer.blend")
+            assert bpy.ops.wm.save_as_mainfile(filepath=path, copy=True) == {"FINISHED"}
+            assert cache.target is None and data.is_editmode
+            with bpy.data.libraries.load(path) as (source, _):
+                assert set(source.meshes) == {claimed.name, data.name}, source.meshes
+        cache.acquire()
+        bpy.ops.object.mode_set(mode="OBJECT")
+        adapter.capture(old, full=True)
+        assert cache.target is None
+        cache.acquire()
+        ui.stop()
+        assert cache.target is None and claimed.use_fake_user
+        print("Edit buffer reuse, cleanup, external adoption, purge and save passed")
+    finally:
+        unregister()
+
+
 run()
+buffer_lifecycle()

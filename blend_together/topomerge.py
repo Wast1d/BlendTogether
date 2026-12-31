@@ -10,8 +10,8 @@ import numpy as np
 
 from . import mesh
 
-_LIMIT = (50_000, 100_000, 50_000, 200_000)
-_LAYER_LIMIT = 16 * 1024**2
+_LIMIT = (100_000, 200_000, 100_000, 400_000)
+_LAYER_LIMIT = 32 * 1024**2
 
 
 def _check_size(counts, layout):

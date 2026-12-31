@@ -41,6 +41,12 @@ def stop(*args):
 
 
 @persistent
+def clear_edit_buffer(*args):
+    if active:
+        active.adapter.edit_buffer.clear()
+
+
+@persistent
 def mark_changes(scene, depsgraph):
     if not active:
         return
@@ -312,9 +318,13 @@ class BT_Panel:
         room = active.replica
         if room:
             box = layout.box()
-            syncing = room.waiting is not None or active.inbox or active.deferred
+            syncing = active.reconnecting or room.waiting is not None or active.inbox or active.deferred
             label = tr("Syncing", "Synchronisation") if syncing else tr("Connected", "Connecté")
+            if active.reconnecting:
+                label = tr("Reconnecting", "Reconnexion") + f" {active.reconnecting}/6"
             box.label(text=f"{label}  ·  r{room.revision}", icon="TIME" if syncing else "CHECKMARK")
+            if active.latency is not None:
+                box.label(text=tr("Relay round trip", "Aller-retour relais") + f"   {active.latency} ms")
             box.label(text=f"{active.ip}  /  {active.port}")
             box.prop(cfg, "interval", text=tr("Interval (s)", "Intervalle (s)"))
             if active.fingerprint:
@@ -390,6 +400,8 @@ def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
     WindowManager.blend_together = PointerProperty(type=BT_Settings, options={"SKIP_SAVE"})
+    for handlers in (bpy.app.handlers.save_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        handlers.append(clear_edit_buffer)
     bpy.app.handlers.save_pre.append(textures.pack_dirty)
     bpy.app.handlers.load_pre.append(stop)
     bpy.app.handlers.depsgraph_update_post.append(mark_changes)
@@ -402,6 +414,8 @@ def unregister():
     bpy.app.handlers.depsgraph_update_post.remove(mark_changes)
     bpy.app.handlers.load_pre.remove(stop)
     bpy.app.handlers.save_pre.remove(textures.pack_dirty)
+    for handlers in (bpy.app.handlers.save_pre, bpy.app.handlers.undo_pre, bpy.app.handlers.redo_pre):
+        handlers.remove(clear_edit_buffer)
     del WindowManager.blend_together
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

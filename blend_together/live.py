@@ -1,33 +1,46 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Read-only mesh transform previews and recoverable local conflict copies."""
+from itertools import islice
+
 import bmesh
 import bpy
 import numpy as np
 
-from . import mesh
+from . import mesh, rig
 
 
-def preview(data, old):
+PREVIEW = 64 * mesh.CHUNK
+
+
+def preview(data, old, sample=0):
     """Observe vertex motion. Never change indices or flush a modal BMesh."""
     if not data.is_editmode or data.shape_keys or old.get("shape_layout"):
         return old
     bm = bmesh.from_edit_mesh(data)
     count, edges, faces, _ = old["topology"]["counts"]
-    if (not count or count > 20_000 or (len(bm.verts), len(bm.edges), len(bm.faces)) !=
+    if (not count or count > 250_000 or (len(bm.verts), len(bm.edges), len(bm.faces)) !=
             (count, edges, faces)):
         return old
     # Extruding or dissolving can leave indices unset. Wait for a complete
     # nonmodal sample rather than guessing which vertex the tool is moving.
-    coords = np.empty((count, 3), dtype="<f4")
-    for i, vertex in enumerate(bm.verts):
-        if vertex.index != i:
+    # Bound the cost of each modal sample on a dense cage. Always refresh
+    # the active vertex first, then cycle through contiguous block ranges.
+    begin = (sample % ((count + PREVIEW - 1) // PREVIEW)) * PREVIEW
+    active = bm.select_history.active
+    if isinstance(active, bmesh.types.BMVert) and 0 <= active.index < count:
+        begin = (begin + active.index // PREVIEW * PREVIEW) % (
+            ((count + PREVIEW - 1) // PREVIEW) * PREVIEW)
+    end = min(begin + PREVIEW, count)
+    coords = np.empty((end - begin, 3), dtype="<f4")
+    for i, vertex in enumerate(islice(bm.verts, begin, end)):
+        if vertex.index != begin + i:
             return old
         coords[i] = vertex.co
     if not np.isfinite(coords).all():
         return old
     result = old
-    for start in range(0, count, mesh.CHUNK):
-        key = f"p:{start // mesh.CHUNK}"
+    for start in range(0, len(coords), mesh.CHUNK):
+        key = f"p:{(begin + start) // mesh.CHUNK}"
         blob = mesh._pack(coords[start:start+mesh.CHUNK])
         if old.get(key) != blob:
             if result is old:
@@ -36,7 +49,7 @@ def preview(data, old):
     return result
 
 
-def backup(name, fields):
+def backup(name, fields, skin=None):
     """Keep local base geometry without adding an object to the shared scene."""
     source = bpy.data.meshes.get(name)
     data = bpy.data.meshes.new("BT Conflict - " + name)
@@ -44,7 +57,16 @@ def backup(name, fields):
         if source:
             for material in source.materials:
                 data.materials.append(material)
-        mesh.apply(data, fields)
+        # Blender creates shape keys and vertex groups through an object.
+        # This temporary owner never belongs to a scene or collection.
+        owner = bpy.data.objects.new(".BT-recovery", data) if fields.get("shape_layout") or skin else None
+        try:
+            mesh.apply(data, fields)
+            if skin and skin["layout"] == rig._identity(data):
+                rig._apply_weights(owner, list(rig._weights(owner, skin)), {})
+        finally:
+            if owner:
+                bpy.data.objects.remove(owner, do_unlink=False)
         data.use_fake_user = True
         return data.name
     except Exception:

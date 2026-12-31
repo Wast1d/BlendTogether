@@ -24,7 +24,7 @@ import threading
 import time
 from contextlib import suppress
 
-PROTOCOL = 4
+PROTOCOL = 5
 MAX_FRAME = 64 * 1024 * 1024
 MAX_STATE = MAX_FRAME - 64 * 1024  # reserve room for welcome and peer metadata
 MAX_PEERS = 32
@@ -56,13 +56,21 @@ def frame(message):
 
 
 async def receive(reader, limit=MAX_FRAME):
-    # Idle clients are allowed. Once a frame starts it must finish promptly.
+    # Do not disconnect a slow upload that is still making progress.
+    # Bound both inactivity and the total duration of a partial frame.
     first = await reader.readexactly(1)
-    async with asyncio.timeout(IO_TIMEOUT):
-        size = struct.unpack("!I", first + await reader.readexactly(3))[0]
+    async with asyncio.timeout(300):
+        async with asyncio.timeout(IO_TIMEOUT):
+            size = struct.unpack("!I", first + await reader.readexactly(3))[0]
         if not 0 < size <= limit:
             raise ProtocolError("Invalid frame size")
-        data = await reader.readexactly(size)
+        data = bytearray()
+        while len(data) < size:
+            async with asyncio.timeout(IO_TIMEOUT):
+                part = await reader.read(min(262144, size - len(data)))
+            if not part:
+                raise asyncio.IncompleteReadError(bytes(data), size)
+            data.extend(part)
     try:
         message = json.loads(data.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
@@ -153,6 +161,7 @@ class Peer:
         self.id = secrets.token_hex(8)
         self.name = name
         self.writer = writer
+        self.compact = False
         self.presence = None
         self.presence_at = 0
         self.flushing = None
@@ -174,8 +183,16 @@ class Peer:
 
     async def flush(self):
         try:
-            async with asyncio.timeout(IO_TIMEOUT):
-                await self.writer.drain()
+            async with asyncio.timeout(300):
+                while True:
+                    before = self.writer.transport.get_write_buffer_size()
+                    try:
+                        async with asyncio.timeout(IO_TIMEOUT):
+                            await self.writer.drain()
+                        break
+                    except TimeoutError:
+                        if self.writer.transport.get_write_buffer_size() >= before:
+                            raise
         except OSError:
             self.writer.transport.abort()
         finally:
@@ -192,6 +209,7 @@ class Room:
         self.revision = 0
         self.connections = 0
         self.peers = {}
+        self.receipts = {}
         self.state = {}
         self.sizes = {}
         self.total = 2
@@ -222,11 +240,18 @@ class Room:
             raise ProtocolError(f"Room requires Blender {self.version}")
         if len(self.peers) >= MAX_PEERS:
             raise ProtocolError("Room is full")
+        resume = hello.get("resume")
+        if resume is not None:
+            if not isinstance(resume, dict) or resume.get("room") != self.room_id:
+                raise ProtocolError("Room changed. Rejoin explicitly.")
+            prior = string(resume.get("client"), 32)
         peer = Peer(string(hello.get("name"), 64), writer)
+        peer.compact = hello.get("compact") is True
         peer.send(frame({
             "type": "welcome",
             "room": self.room_id,
             "seed": not self.peers and not self.revision,
+            "receipt": self.receipts.get(prior) if resume is not None else None,
             "client": peer.id,
             "revision": self.revision,
             "state": self.state,
@@ -292,6 +317,9 @@ class Room:
 
     def dispatch(self, peer, message):
         # No await between checking a revision and queuing the broadcast.
+        if message.get("type") == "ping":
+            peer.send(frame({"type": "pong", "id": counter(message.get("id"))}))
+            return
         if message.get("type") == "presence":
             peer.presence = frame({
                 "type": "presence",
@@ -312,6 +340,7 @@ class Room:
         changes = message.get("changes", {})
         remove = message.get("remove", {})
         drop = message.get("drop", [])
+        deliver = not peer.compact or len(self.peers) > 1
         update = frame({
             "type": "patch",
             "client": peer.id,
@@ -320,9 +349,18 @@ class Room:
             "changes": changes,
             "remove": remove,
             "drop": drop,
-        })
+        }) if deliver else None
         self.apply(changes, remove, drop)
-        self.broadcast(update)
+        # A committed sender already has every byte. Only return the
+        # sequence and revision, even for the initial multi-megabyte scene.
+        self.receipts.pop(peer.id, None)
+        self.receipts[peer.id] = [seq, self.revision]
+        if len(self.receipts) > 256:
+            del self.receipts[next(iter(self.receipts))]
+        if update is not None:
+            self.broadcast(update, exclude=peer if peer.compact else None)
+        if peer.compact:
+            peer.send(frame({"type": "ack", "seq": seq, "revision": self.revision}))
 
     async def handle(self, reader, writer):
         peer = None

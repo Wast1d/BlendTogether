@@ -20,7 +20,7 @@ import relay
 sys.path.pop(0)
 
 TOKEN = "room token for tests"
-HELLO = dict(type="hello", protocol=4, token=TOKEN, version="4.5", name="Léa")
+HELLO = dict(type="hello", protocol=5, token=TOKEN, version="4.5", name="Léa")
 
 
 class Client:
@@ -81,8 +81,29 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             while self.room.connections:
                 await asyncio.sleep(0.01)
 
+    async def test_compact_delivery_heartbeat_and_rejoin_receipt(self):
+        host, first = await self.join(compact=True)
+        other, _ = await self.join()
+        await host.expect("peers")
+        large = {"texture/a": {"pixels": "x" * 200_000}}
+        host.send(type="patch", seq=7, base=0, changes=large)
+        ack = await host.expect("ack")
+        self.assertEqual(ack, {"type": "ack", "seq": 7, "revision": 1})
+        self.assertLess(len(relay.frame(ack)), 64)
+        self.assertEqual((await other.expect("patch"))["changes"], large)
+        host.send(type="ping", id=3)
+        self.assertEqual(await host.expect("pong"), {"type": "pong", "id": 3})
+        resume = {"client": first["client"], "room": first["room"]}
+        _, welcome = await self.join(compact=True, resume=resume)
+        self.assertEqual(welcome["receipt"], [7, 1])
+        self.assertEqual(welcome["state"], large)
+        wrong = await self.connect()
+        wrong.send(**HELLO, resume=dict(resume, room="changed"))
+        self.assertIn("Room changed", (await wrong.expect("error"))["message"])
+
     async def test_auth_version_and_handshake(self):
-        for bad in (dict(token="wrong"), dict(protocol=1), dict(protocol=3), dict(name=""), dict(version="4")):
+        for bad in (dict(token="wrong"), dict(protocol=1), dict(protocol=3), dict(protocol=4),
+                    dict(name=""), dict(version="4")):
             guest = await self.connect()
             guest.send(**{**HELLO, **bad})
             self.assertNotIn(TOKEN, str(await guest.expect("error")))
@@ -268,6 +289,20 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             await client.expect("error")
             self.assertEqual(self.room.state, {})
             self.assertEqual(self.room.revision, 0)
+
+    async def test_progress_extends_read_timeout_but_stalls_are_bounded(self):
+        reader = asyncio.StreamReader()
+        packet = relay.frame({"type": "ping", "id": 8})
+        with patch.object(relay, "IO_TIMEOUT", 0.3):
+            reader.feed_data(packet[:5])
+            read = asyncio.create_task(relay.receive(reader))
+            for part in (packet[5:10], packet[10:20], packet[20:]):
+                await asyncio.sleep(0.13)
+                reader.feed_data(part)
+            self.assertEqual(await read, {"type": "ping", "id": 8})
+            reader.feed_data(packet[:5])
+            with self.assertRaises(TimeoutError):
+                await relay.receive(reader)
 
     async def test_idle_handshake_timeout(self):
         with patch.object(relay, "HELLO_TIMEOUT", 0.05):

@@ -159,10 +159,16 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
         return remote
     if remote == base:
         return local
+    if topic.startswith("skin/") and geometry is not None:
+        from . import editweights
+        result, collision = editweights.merge(base, local, remote)
+        if collision:
+            conflicts.add(topic)
+        return result
     # Deletion vs edit, concurrent creations and connectivity changes cannot
     # be composed field by field. The first accepted version stays visible.
     is_mesh = topic.startswith(("mesh/", "multires/"))
-    structural = ("topology", "shape_layout") if is_mesh else {
+    structural = ("topology", "shape_layout", "cage") if is_mesh else {
         "group": ("layout",), "notes": ("count",), "object": ("kind",),
         "texture": ("layout",), "skin": ("layout", "groups"), "rig": ("rest",),
         "lattice": ("layout",), "curve": ("layout",), "font": ("layout",), "pencil": ("layout",),
@@ -236,17 +242,26 @@ class Replica:
         self.revision = welcome["revision"]
         self.server = _welcome(welcome["state"])
         for key in self.server:
-            if key.startswith("mesh/"):
-                self.server[key] = layerwire.expand(self.server[key], geometry)
+            if key.startswith(("mesh/", "skin/")):
+                self.server[key] = layerwire.expand(self.server[key], geometry, skin=key.startswith("skin/"))
         self.wanted = self.server.copy()
         self.geometry = geometry
         self.seq = 0
         self.waiting = None
+        self.submitted = self.sent_state = None
         self.conflicts = set()
         self.pending = set()
         self.recovery = {}
 
     def reconcile(self, key, base, local, remote, before=None):
+        if key.startswith("skin/"):
+            conflicts = set()
+            result = merge(key, base, local, remote, conflicts, self.geometry)
+            if conflicts:
+                self.conflicts.update(conflicts)
+                if local and local != result:
+                    self.recovery.setdefault(key, local)
+            return result
         if not key.startswith("mesh/"):
             return merge(key, base, local, remote, self.conflicts, self.geometry)
         if local == base or local == remote:
@@ -269,7 +284,7 @@ class Replica:
         result = merge(key, base, local, remote, conflicts, self.geometry, allow_topology=safe)
         if conflicts:
             self.conflicts.update(conflicts)
-            if local and local != result and not local.get("shape_layout"):
+            if local and local != result:
                 self.recovery.setdefault(key, local)
         return result
 
@@ -295,28 +310,78 @@ class Replica:
         before = {k: _flat(k, self.server[k]) for k in self.pending if k in self.server}
         after = {k: _flat(k, self.wanted[k]) for k in self.pending if k in self.wanted}
         for key in self.pending:
-            if not key.startswith("mesh/"):
+            if not key.startswith(("mesh/", "skin/")):
                 continue
+            skin = key.startswith("skin/")
             old, new = before.get(key, {}), after.get(key, {})
             names = {k for k in old.keys() | new.keys()
-                     if k.startswith("a:") and old.get(k) != new.get(k)}
+                     if k.startswith("group/" if skin else "a:") and old.get(k) != new.get(k)}
             if key in before:
-                before[key] = layerwire.flatten(old, names, self.geometry)
+                before[key] = layerwire.flatten(old, names, self.geometry, key.startswith("skin/"))
             if key in after:
-                after[key] = layerwire.flatten(new, names, self.geometry)
+                after[key] = layerwire.flatten(new, names, self.geometry, key.startswith("skin/"))
         patch = difference(before, after)
         if not any(patch.values()):
             self.pending.clear()
             return None
         self.seq += 1
         self.waiting = self.seq
-        return dict(type="patch", seq=self.seq, base=self.revision, **patch)
+        self.submitted = dict(type="patch", seq=self.seq, base=self.revision, **patch)
+        # observe() replaces dictionaries on change. Retain the immutable
+        # values actually transmitted even if more edits arrive before ACK.
+        self.sent_state = {k: self.wanted.get(k)
+                           for k in patch["changes"].keys() | patch["remove"].keys() | set(patch["drop"])}
+        return self.submitted
+
+    def _accept(self, seq, revision):
+        if (self.submitted is None or seq != self.waiting or revision != self.revision + 1
+                or self.submitted["base"] != self.revision):
+            raise ValueError("Unexpected compact acknowledgement")
+        self.server = self.server.copy()
+        for topic, value in self.sent_state.items():
+            if value is None:
+                self.server.pop(topic, None)
+            else:
+                self.server[topic] = value
+            if self.wanted.get(topic) == value:
+                self.pending.discard(topic)
+        self.revision = revision
+        self.waiting = self.submitted = self.sent_state = None
+
+    def resume(self, welcome):
+        """Reconcile a fresh snapshot with local edits made during an outage."""
+        fresh = Replica(welcome, self.geometry)
+        receipt = welcome.get("receipt")
+        if self.waiting is not None and receipt == [self.waiting, self.revision + 1]:
+            self._accept(*receipt)
+        if fresh.revision < self.revision:
+            raise ValueError("Room revision went backwards")
+        before, self.server = self.server, fresh.server
+        self.client, self.revision = fresh.client, fresh.revision
+        self.waiting = self.submitted = self.sent_state = None
+        self.pending.clear()
+        touched = set()
+        for key in before.keys() | self.wanted.keys() | self.server.keys():
+            local, remote = self.wanted.get(key), self.server.get(key)
+            final = self.reconcile(key, before.get(key), local, remote, before)
+            if final != local:
+                touched.add(key)
+                if final is None:
+                    self.wanted.pop(key, None)
+                else:
+                    self.wanted[key] = final
+            if final != remote:
+                self.pending.add(key)
+        return touched
 
     def receive(self, message):
+        if message["type"] == "ack":
+            self._accept(message["seq"], message["revision"])
+            return set()
         if message["type"] == "retry":
             if message["seq"] != self.waiting or message["revision"] != self.revision:
                 raise ValueError("Unexpected retry")
-            self.waiting = None
+            self.waiting = self.submitted = self.sent_state = None
             return set()
         if message["type"] != "patch" or message["revision"] != self.revision + 1:
             raise ValueError("Revision gap. Rejoin to resynchronize.")
@@ -325,15 +390,16 @@ class Replica:
         drawings = [k for k in affected if k.startswith("pencil/")]
         meshes = {}
         for key in affected:
-            if key.startswith("mesh/") and key not in message["drop"]:
-                names = layerwire.layers(message["changes"].get(key, {}))
-                names.update(layerwire.layers(message["remove"].get(key, ())))
+            if key.startswith(("mesh/", "skin/")) and key not in message["drop"]:
+                skin = key.startswith("skin/")
+                names = layerwire.layers(message["changes"].get(key, {}), skin)
+                names.update(layerwire.layers(message["remove"].get(key, ()), skin))
                 if names:
                     meshes[key] = names
         wire = before.copy() if drawings or meshes else before
         for key, names in meshes.items():
             if key in before:
-                wire[key] = layerwire.flatten(before[key], names, self.geometry)
+                wire[key] = layerwire.flatten(before[key], names, self.geometry, key.startswith("skin/"))
         for key in drawings:
             if key in before:
                 wire[key] = _flat(key, before[key])
@@ -343,13 +409,13 @@ class Replica:
                 accepted[key] = _drawing(accepted[key])
         for key in meshes:
             if key in accepted:
-                accepted[key] = layerwire.expand(accepted[key], self.geometry, meshes[key])
+                accepted[key] = layerwire.expand(accepted[key], self.geometry, meshes[key], key.startswith("skin/"))
         self.server = accepted
         self.revision += 1
         if message["client"] == self.client:
             if self.waiting != message["seq"]:
                 raise ValueError("Unexpected acknowledgement")
-            self.waiting = None
+            self.waiting = self.submitted = self.sent_state = None
             for key in affected:
                 if self.wanted.get(key) == self.server.get(key):
                     self.pending.discard(key)

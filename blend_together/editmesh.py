@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Exchange small base meshes in Edit Mode between operators on the main thread.
+"""Exchange base meshes in Edit Mode between operators on the main thread.
 
 Never flush the editor into the original mesh. BMesh.to_mesh can refresh
 transient element indices, so defer while a modal operator is running.
@@ -11,29 +11,22 @@ import numpy as np
 
 from . import mesh
 
-_MAX_VERTS = 50_000
-_MAX_FACES = 50_000
-_MAX_EDGES = 100_000
-_MAX_LOOPS = 200_000
-_MAX_LAYER_BYTES = 16 * 1024**2
+_MAX_VERTS = 250_000
+_MAX_FACES = 250_000
+_MAX_EDGES = 500_000
+_MAX_LOOPS = 1_000_000
+_MAX_LAYER_BYTES = 64 * 1024**2
 
 
 def _check(data, bm, observed=None):
     verts, edges, faces = len(bm.verts), len(bm.edges), len(bm.faces)
     if verts > _MAX_VERTS or edges > _MAX_EDGES or faces > _MAX_FACES:
         raise ValueError("Large mesh edits are shared after leaving Edit Mode")
-    if (data.has_custom_normals or bm.verts.layers.deform or bm.verts.layers.skin
-            or bm.verts.layers.shape or len(data.attributes) > 64):
+    if data.has_custom_normals or bm.verts.layers.skin or len(data.attributes) > 64:
         raise ValueError("Unsupported custom data on edit mesh")
-    active = bpy.context.edit_object
-    owners = (active,) if data.users == 1 and active and active.data == data else bpy.data.objects
-    for ob in owners:
-        if ob.type == "MESH" and ob.data == data and (
-                ob.vertex_groups or any(m.type == "MULTIRES" for m in ob.modifiers)):
-            raise ValueError("Vertex groups or Multires require leaving Edit Mode")
 
-    # Count the corners once per live capture. Eligibility and a sparse commit
-    # run in that same timer callback with the freshly captured local counts.
+    # For equal dimensions use the last count as an estimate. The exported
+    # mesh supplies the exact loop count before its attributes are read.
     if observed is not None:
         counts = observed["topology"]["counts"]
         if counts[:3] != [verts, edges, faces]:
@@ -63,8 +56,8 @@ def _check(data, bm, observed=None):
 
 def _editor(data):
     if (not isinstance(data, bpy.types.Mesh) or not data.is_editmode
-            or not data.is_editable or data.library or data.override_library or data.shape_keys):
-        raise ValueError("Expected a local edit mesh without shape keys")
+            or not data.is_editable or data.library or data.override_library):
+        raise ValueError("Expected an editable local mesh")
     observer = {"BLEND_TOGETHER_OT_observe_pointer", "blend_together.observe_pointer"}
     if any(op.bl_idname not in observer for w in bpy.context.window_manager.windows
            for op in w.modal_operators):
@@ -72,23 +65,77 @@ def _editor(data):
     return bmesh.from_edit_mesh(data)
 
 
-def capture(data, previous=None):
+def protected(data, bm=None):
+    """Changing connectivity could invalidate weights, keys or displacement grids."""
+    if data.shape_keys or (bm is not None and (bm.verts.layers.deform or bm.verts.layers.shape)):
+        return True
+    active = bpy.context.edit_object
+    owners = (active,) if data.users == 1 and active and active.data == data else bpy.data.objects
+    return any(ob.type == "MESH" and ob.data == data and
+               (ob.vertex_groups or any(m.type == "MULTIRES" for m in ob.modifiers))
+               for ob in owners)
+
+
+class EditBuffer:
+    """One unowned export target per session. Never write into a user-owned ID."""
+
+    def __init__(self):
+        self.target = None
+        self.uid = self.name = None
+
+    def _available(self):
+        try:
+            m = self.target
+            return (m is not None and m.session_uid == self.uid and m.name == self.name
+                    and not m.users and not m.is_editmode and not m.library and not m.shape_keys
+                    and not m.materials and not m.use_fake_user and not m.animation_data)
+        except ReferenceError:  # Reload, undo, or an explicit orphan purge.
+            return False
+
+    def acquire(self):
+        if not self._available():
+            self.target = bpy.data.meshes.new(".BlendTogether-sample")
+            self.uid, self.name = self.target.session_uid, self.target.name
+        return self.target
+
+    def clear(self):
+        if self._available():
+            bpy.data.meshes.remove(self.target, do_unlink=False)
+        self.target = self.uid = self.name = None
+
+
+def capture(data, previous=None, *, buffer=None):
     """Read an edit mesh without changing selection, mode or the base data."""
     bm = _editor(data)
-    _check(data, bm)
-    scratch = bpy.data.meshes.new(".BlendTogether-edit")
+    same_counts = previous and previous["topology"]["counts"][:3] == [
+        len(bm.verts), len(bm.edges), len(bm.faces)]
+    _check(data, bm, previous if same_counts else None)
+    if data.shape_keys:
+        from . import editkeys
+        result = editkeys.capture(data, bm, previous)
+        if previous and (result["topology"] != previous["topology"]
+                         or result["shape_layout"] != previous["shape_layout"]):
+            raise ValueError("Changed key layout or topology requires Object Mode")
+        return result
+    scratch = buffer.acquire() if buffer is not None else bpy.data.meshes.new(".BlendTogether-edit")
     try:
         # Export directly to a separate, unowned mesh. Do not construct a
         # second complete BMesh or search the scene for owners of this ID.
         bm.to_mesh(scratch)
-        return mesh.capture(scratch, previous, owner_index={})
+        if same_counts and len(scratch.loops) != previous["topology"]["counts"][3]:
+            _check(data, bm)
+        result = mesh.capture(scratch, previous, owner_index={})
+        if (previous and result["topology"] != previous["topology"] and protected(data, bm)):
+            raise ValueError("Topology edits on weighted or Multires meshes require Object Mode")
+        return result
     finally:
-        bpy.data.meshes.remove(scratch, do_unlink=False)
+        if buffer is None:
+            bpy.data.meshes.remove(scratch, do_unlink=False)
 
 
-def _limits(state):
-    if not state or state.get("shape_layout") or any(k.startswith(("kp:", "shape")) and
-            k != "shape_layout" for k in state):
+def _limits(state, keyed=False):
+    if not state or (not keyed and (state.get("shape_layout") or any(
+            k.startswith(("kp:", "shape")) and k != "shape_layout" for k in state))):
         raise ValueError("Keyed mesh changes require Object Mode")
     counts = state["topology"]["counts"]
     mesh._topology_bytes(counts)
@@ -112,8 +159,16 @@ def can_apply(data, state, previous):
     try:
         bm = _editor(data)
         _check(data, bm, previous)
-        _limits(state)
-        return bool(previous and not previous.get("shape_layout"))
+        _limits(state, bool(data.shape_keys))
+        if not previous:
+            return False
+        if data.shape_keys:
+            from . import editkeys
+            return editkeys.can_apply(data, bm, state, previous)
+        if previous.get("shape_layout"):
+            return False
+        return (previous["topology"] == state["topology"] and _layout(previous) == _layout(state)
+                or not protected(data, bm))
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, RuntimeError):
         return False
 
@@ -327,15 +382,24 @@ def _replace(data, bm, state, previous):
 def apply(data, state, previous):
     """Apply a merged snapshot between tools without ever switching modes."""
     bm = _editor(data)
-    counts = _limits(state)
-    if not previous or previous.get("shape_layout"):
+    counts = _limits(state, bool(data.shape_keys))
+    if not previous or bool(previous.get("shape_layout")) != bool(data.shape_keys):
         raise ValueError("Missing or unsupported edit mesh snapshot")
     structural = state["topology"] != previous["topology"] or _layout(state) != _layout(previous)
     _check(data, bm, None if structural else previous)
     if state == previous:
         return
     if structural:
+        if protected(data, bm):
+            raise ValueError("Layer or topology replacement would discard protected data")
         _replace(data, bm, state, previous)
+        return
+    if data.shape_keys:
+        from . import editkeys
+        plan = editkeys.prepare(data, bm, state, previous)
+        attrs = _attributes(bm, state, previous, counts)
+        _write_attributes(attrs)
+        editkeys.apply(data, bm, plan)
         return
     positions = _positions(bm, state, previous)
     attrs = _attributes(bm, state, previous, counts)

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Split large mesh layers into independently replaceable relay fields.
 
-In memory, adapters still see a single validated buffer per UV, color or mask
-layer. Positions already have their own chunk layout. A transform never needs
+In memory, adapters still see a single validated buffer per UV, color, mask
+or weight layer. Positions already have their own chunk layout. A transform never needs
 to decode an attribute. The relay can assemble a full snapshot for late joins.
 """
 
@@ -40,17 +40,41 @@ def _split(packed, n, mesh):
     return parts
 
 
-def layers(fields):
+def layers(fields, skin=False):
+    prefix = "group/" if skin else "a:"
     result = set()
     for name in fields:
-        if name.startswith("a:"):
+        if name.startswith(prefix):
             result.add(name)
         elif name.startswith("q:"):
             _, _, suffix = name[2:].partition(":")
             if not suffix:
                 raise ValueError("Invalid attribute block")
-            result.add("a:" + suffix)
+            result.add(prefix + suffix)
     return result
+
+
+def _weight_sizes(state, mesh):
+    # Sparse memberships are sorted pairs of uint32 index and float32
+    # weight. A 4 KiB field always contains complete records.
+    from . import rig
+    counts = state["layout"][0]
+    mesh._topology_bytes(counts)
+    sizes, total = {}, 0
+    for key, layer in state.items():
+        if not key.startswith("group/"):
+            continue
+        if not isinstance(layer, list) or len(layer) != 3:
+            raise ValueError("Invalid group header")
+        locked, count, packed = layer
+        if (type(locked) is not bool or type(count) is not int or not 0 <= count <= counts[0]
+                or not isinstance(packed, str) or len(sizes) >= rig._MAX_BONES):
+            raise ValueError("Invalid group size")
+        total += count
+        if total > rig._MAX_WEIGHTS:
+            raise ValueError("Too many memberships")
+        sizes[key] = count * rig._PAIR.size
+    return sizes
 
 
 def _sizes(state, mesh):
@@ -73,10 +97,11 @@ def _sizes(state, mesh):
     return sizes
 
 
-def flatten(state, names, mesh):
+def flatten(state, names, mesh, skin=False):
     if not names or not state:
         return state
-    sizes = _sizes(state, mesh)
+    sizes = _weight_sizes(state, mesh) if skin else _sizes(state, mesh)
+    prefix_len = 6 if skin else 2
     flat = state.copy()
     for key in names:
         n = sizes.get(key, 0)
@@ -86,20 +111,21 @@ def flatten(state, names, mesh):
         parts = _split(packed, n, mesh)
         flat[key] = [domain, kind, parts[0]]
         for index, part in enumerate(parts[1:], 1):
-            flat[f"q:{index}:{key[2:]}"] = part
+            flat[f"q:{index}:{key[prefix_len:]}"] = part
     return flat
 
 
-def expand(state, mesh, names=None):
+def expand(state, mesh, names=None, skin=False):
     # A welcome contains only wire fields. On an incremental update, the
     # untouched layers are already in memory as complete packed buffers.
     chunks = {key for key in state if key.startswith("q:")}
     if names is None:
-        names = layers(state)
+        names = layers(state, skin)
     if not names and not chunks:
         return state
     result = state.copy()
-    sizes = _sizes(state, mesh)
+    sizes = _weight_sizes(state, mesh) if skin else _sizes(state, mesh)
+    prefix_len = 6 if skin else 2
     for key in names:
         n = sizes.get(key, 0)
         if n <= SIZE:
@@ -107,7 +133,7 @@ def expand(state, mesh, names=None):
         domain, kind, first = state[key]
         parts = [first]
         for offset in range(SIZE, n, SIZE):
-            field = f"q:{offset // SIZE}:{key[2:]}"
+            field = f"q:{offset // SIZE}:{key[prefix_len:]}"
             if field not in result:
                 raise ValueError("Missing attribute block")
             chunks.remove(field)

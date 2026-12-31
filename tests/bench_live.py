@@ -31,7 +31,12 @@ def measure(before, sample, label, results):
     def transfer():
         patch = room.outgoing()
         encoded = wire.encode(patch)
-        room.receive(dict(patch, revision=room.revision + 1, client="a"))
+        if hasattr(room, "sent_state"):
+            ack = dict(type="ack", revision=room.revision + 1, seq=patch["seq"])
+        else:
+            ack = dict(patch, revision=room.revision + 1, client="a")
+        results[label + "_ack_bytes"] = len(wire.encode(ack))
+        room.receive(ack)
         assert not room.waiting and not room.pending
         return patch, len(encoded)
 

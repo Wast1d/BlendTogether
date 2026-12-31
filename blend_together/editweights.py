@@ -53,7 +53,16 @@ def _identity(bm, geometry):
         return [counts, digest(packed, size)]
     temporary = bpy.data.meshes.new(".BlendTogether-weights")
     try:
-        bm.to_mesh(temporary)
+        # Exporting a keyed BMesh can flush pending shape offsets. Sample
+        # a private copy if the caller did not pass the geometry snapshot.
+        if bm.verts.layers.shape:
+            copy = bm.copy()
+            try:
+                copy.to_mesh(temporary)
+            finally:
+                copy.free()
+        else:
+            bm.to_mesh(temporary)
         return rig._identity(temporary)
     finally:
         bpy.data.meshes.remove(temporary, do_unlink=False)

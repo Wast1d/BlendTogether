@@ -13,7 +13,7 @@ import ssl
 import struct
 import time
 
-PROTOCOL = 4
+PROTOCOL = 5
 LIMIT = 64 * 1024 * 1024
 BUDGET = 2 * 1024 * 1024
 HEADER = struct.Struct("!I")
@@ -27,8 +27,12 @@ def encode(message):
     return HEADER.pack(len(data)) + data
 
 
+class CertificateError(ConnectionError):
+    """Terminal identity errors must never trigger automatic retries."""
+
+
 class Channel:
-    def __init__(self, address, port, name, token, version, fingerprint=""):
+    def __init__(self, address, port, name, token, version, fingerprint="", *, compact=False, resume=None):
         ip = ipaddress.IPv4Address(address)
         host = str(ip)
         if not isinstance(fingerprint, str) or (fingerprint and not re.fullmatch(r"[a-f0-9]{64}", fingerprint)):
@@ -40,13 +44,18 @@ class Channel:
         self.buffer = bytearray()
         self.pending = bytearray()
         self.write_size = 0
-        self.send(dict(type="hello", protocol=PROTOCOL, name=name, token=token, version=version))
+        self.send(dict(type="hello", protocol=PROTOCOL, name=name, token=token, version=version,
+                       compact=compact, resume=resume))
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setblocking(False)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.connecting = True
-        self.started = time.monotonic()
-        result = self.sock.connect_ex((host, port))
+        self.started = self.last_read = time.monotonic()
+        try:
+            result = self.sock.connect_ex((host, port))
+        except OSError:
+            self.sock.close()
+            raise
         if result not in (0, errno.EWOULDBLOCK, errno.EINPROGRESS, errno.EALREADY, 10035):
             self.close()
             raise ConnectionError(f"Connection failed ({result})")
@@ -82,7 +91,7 @@ class Channel:
                 return False
             der = self.sock.getpeercert(binary_form=True)
             if not der or not secrets.compare_digest(hashlib.sha256(der).hexdigest(), self.fingerprint):
-                raise ConnectionError("Room certificate mismatch. Ask the host for a fresh invitation.")
+                raise CertificateError("Room certificate mismatch. Ask the host for a fresh invitation.")
             self.handshaking = False
         return True
 
@@ -100,6 +109,8 @@ class Channel:
                 if not self.write_size:
                     self.write_size = min(len(self.pending), BUDGET)
                 sent = self.sock.send(memoryview(self.pending)[:self.write_size])
+                if not sent:
+                    raise ConnectionError("Relay stopped accepting data")
                 del self.pending[:sent]
                 self.write_size = 0
             except WOULD_BLOCK:
@@ -134,6 +145,7 @@ class Channel:
                 if messages:
                     break
                 raise ConnectionError("Relay closed the connection")
+            self.last_read = time.monotonic()
             budget -= len(data)
             self.buffer.extend(data)
         return messages
