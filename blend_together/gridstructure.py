@@ -158,6 +158,33 @@ def merge(final_mesh, local_mesh, remote_mesh, local_detail, remote_detail,
                     or detail["name"] != base_detail["name"]
                     or detail["settings"] != base_detail["settings"]):
                 return None
+        # A non-structural peer may only have moved points, weights, keys or
+        # UVs. If the merged cage keeps the structural edit's exact index
+        # order, retain its original frame and compressed surface verbatim.
+        # Stage still verifies reconstruction against that frame before the
+        # live BMesh is changed. No corner remap is necessary on this path.
+        states = (local_mesh, remote_mesh)
+        details = (local_detail, remote_detail)
+        topology = final_mesh["topology"]
+        counts = topology["counts"]
+        for side, donor in enumerate(states):
+            other, detail = 1 - side, details[side]
+            if (topology == base_mesh["topology"] or donor["topology"] != topology
+                    or states[other]["topology"] != base_mesh["topology"]
+                    or details[other] != base_detail or not detail.get("cage")
+                    or any(donor.get(k) != final_mesh.get(k)
+                           for k in ("a:crease_vert", "a:crease_edge"))):
+                continue
+            signature, level, n = detail["topology"]
+            if (signature != sculpt._signature(topology) or len(faces) != counts[2]
+                    or type(level) is not int or not 0 <= level <= sculpt.MAX_LEVELS
+                    or type(n) is not int or not 0 < n <= sculpt.MAX_VERTS
+                    or any(b not in (0, 1) or not 0 <= j < states[b]["topology"]["counts"][2]
+                           or (b == side and j != i) for i, (b, j) in enumerate(faces))):
+                return None
+            mesh._unpack(detail["cage"], 12 * counts[0])
+            mesh._read_positions(None, [n], detail, None)
+            return detail
         identities = {}
         with (_grid(base_mesh, base_detail, identities) as base,
               _grid(local_mesh, local_detail, identities) as local,

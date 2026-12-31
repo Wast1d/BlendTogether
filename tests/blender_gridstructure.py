@@ -123,8 +123,33 @@ def exercise(original, delete, anchor):
 
 def mixed(original, anchor, delete):
     base = mesh.capture(original.data)
-    _, final, edited, rings = branch(original, anchor, (1,), delete)
+    artist, final, edited, rings = branch(original, anchor, (1,), delete)
     faces = [(0, i) for i in rings.values()]
+    # Moving a bottom cage vertex changes the live surface without changing
+    # any grid. Reuse the structural donor's actual compressed frame.
+    bottom = min(original.data.vertices, key=lambda v: v.co.z)
+    coord = tuple(bottom.co)
+    moved = next(v for v in artist.data.vertices if tuple(v.co) == coord)
+    moved.co.x += 0.125
+    artist.data.update()
+    result = mesh.capture(artist.data)
+    cage = sculpt._cage(original.data)
+    cage[3 * bottom.index] += 0.125
+    peer = base | {"p:0": mesh._pack(cage)}
+    reused = gridstructure.merge(result, final, peer, edited, anchor, faces, base, anchor)
+    assert reused == edited and reused["cage"] != result["p:0"]
+    reverse = [(1, i) for _, i in faces]
+    assert gridstructure.merge(result, peer, final, anchor, edited, reverse, base, anchor) == edited
+    assert gridstructure.merge(result, final, peer, edited | {"p:0": "bad"},
+                               anchor, faces, base, anchor) is None
+    with sculpt.temporary(bpy.data.meshes.new("Moved cage")) as target:
+        mesh.apply(target.data, result)
+        sculpt._apply(target, reused, verify=True)
+        compare(sculpt.capture(target, reused), edited)
+        assert mesh.capture(target.data) == result
+        np.testing.assert_allclose(sculpt._surface(target, sculpt.modifier(target)),
+                                   sculpt._surface(artist, sculpt.modifier(artist)),
+                                   rtol=2e-6, atol=2e-6)
     for sign in (-1, 1):
         donor = original.copy()
         donor.data = original.data.copy()
