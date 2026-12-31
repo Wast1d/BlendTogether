@@ -27,7 +27,23 @@ def ring_map(data):
     return {tuple(tuple(data.vertices[i].co) for i in p.vertices): p.index for p in data.polygons}
 
 
-def branch(original, previous, signs, delete):
+def face_maps(*rings):
+    """Simulate the dense topology merger's shared integer identities."""
+    vertices, faces, maps = {}, {}, []
+    for snapshot in rings:
+        ids, loops, starts = [], [], [0]
+        for polygon in snapshot:
+            ring = tuple(vertices.setdefault(v, len(vertices)) for v in polygon)
+            first = ring.index(min(ring))
+            key = ring[first:] + ring[:first]
+            ids.append(faces.setdefault(key, len(faces)))
+            loops.extend(ring)
+            starts.append(len(loops))
+        maps.append(tuple(np.asarray(column, dtype=np.int32) for column in (ids, loops, starts)))
+    return maps
+
+
+def branch(original, previous, signs, delete, *, diagonal=False):
     obj = original.copy()
     obj.data = original.data.copy()
     bpy.context.scene.collection.objects.link(obj)
@@ -39,7 +55,8 @@ def branch(original, previous, signs, delete):
         bpy.ops.mesh.select_mode(type="FACE")
         bpy.ops.mesh.select_all(action="DESELECT")
         bm = bmesh.from_edit_mesh(obj.data)
-        face = max(bm.faces, key=lambda f: sign * f.calc_center_median().z)
+        direction = (sign, sign, 0) if diagonal else (0, 0, sign)
+        face = max(bm.faces, key=lambda f: f.calc_center_median().dot(direction))
         face.select_set(True)
         bm.faces.active = face
         bmesh.update_edit_mesh(obj.data, destructive=False)
@@ -80,6 +97,14 @@ def exercise(original, delete, anchor):
         assert gridstructure.merge(final, left, right, bad, remote, order, base, initial) is None
     merged = gridstructure.merge(final, left, right, local, remote, faces, base, initial)
     compare(merged, reference)
+    maps = face_maps(ring_map(original.data), a, b, rings)
+    compare(gridstructure.merge(final, left, right, local, remote, faces, base, initial,
+                                face_maps=maps), reference)
+    assert gridstructure.merge(final, left, right, altered, remote, faces, base, initial,
+                               face_maps=maps) is None
+    broken = maps[:-1] + [(maps[-1][0], maps[-1][1], maps[-1][2][:-1])]
+    assert gridstructure.merge(final, left, right, local, remote, faces, base, initial,
+                               face_maps=broken) is None
     reverse = [(1 - side, i) for side, i in faces]
     compare(gridstructure.merge(final, right, left, remote, local, reverse, base, initial), merged)
 
@@ -218,4 +243,38 @@ def run():
     print("Multires extrusions, deletions, concurrent sculpts, keys, weights and persistence passed")
 
 
-run()
+def dense():
+    """Run separately with -- --dense. Time the merge after building correspondence."""
+    from time import perf_counter
+
+    assert bpy.app.background and not bpy.data.filepath
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=225, y_subdivisions=225, size=3)
+    obj = bpy.context.object
+    mod = obj.modifiers.new("Detail", "MULTIRES")
+    assert bpy.ops.object.multires_subdivide(modifier=mod.name) == {"FINISHED"}
+    high = sculpt._coords(obj)
+    high[::256, 2] += 0.003
+    sculpt.reshape(obj, mod, high)
+    initial = sculpt.capture(obj)
+    base = mesh.capture(obj.data)
+    _, left, local, a = branch(obj, initial, (1,), False, diagonal=True)
+    _, right, remote, b = branch(obj, initial, (-1,), False, diagonal=True)
+    _, final, reference, rings = branch(obj, initial, (1, -1), False, diagonal=True)
+    faces = [(0, a[f]) if f in a else (1, b[f]) for f in rings]
+    maps = face_maps(ring_map(obj.data), a, b, rings)
+    start = perf_counter()
+    merged = gridstructure.merge(final, left, right, local, remote, faces, base, initial,
+                                 face_maps=maps)
+    elapsed = perf_counter() - start
+    compare(merged, reference)
+    n = final["topology"]["counts"][0]
+    assert n > 50_000 and len(points(merged)) > 200_000
+    error = np.max(abs(points(merged) - points(reference)))
+    print(f"Multires merge {n} cage points, {len(points(merged))} displaced, "
+          f"{elapsed:.3f}s, maximum error {error:.3g}")
+
+
+if "--dense" in sys.argv:
+    dense()
+else:
+    run()

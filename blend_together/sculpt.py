@@ -60,7 +60,12 @@ def _check(obj, level):
 
 
 def _identity(data):
-    return _signature(mesh._topology(data))
+    # Hash native connectivity directly. Building wire blocks only to
+    # immediately unpack them wastes both CPU time and transient buffers.
+    counts = mesh._counts(data)
+    indices = np.empty(mesh._topology_bytes(counts) // 4, "<i4")
+    mesh._indices(data, indices, "foreach_get")
+    return [counts, hashlib.sha256(indices).hexdigest()]
 
 
 def _signature(topology):
@@ -267,9 +272,16 @@ def _subdivide(obj, mod, level):
     mod.levels = level
 
 
+def _close_surface(actual, expected, *, rtol, atol):
+    # Bound NumPy's temporary tolerance and difference arrays on large grids.
+    block = 32768
+    return actual.shape == expected.shape and all(
+        np.allclose(actual[i:i + block], expected[i:i + block], rtol=rtol, atol=atol)
+        for i in range(0, len(actual), block))
+
+
 def _verify_surface(obj, points):
-    actual = _coords(obj)
-    if actual.shape != points.shape or not np.allclose(actual, points, rtol=2e-6, atol=1e-6):
+    if not _close_surface(_coords(obj), points, rtol=2e-6, atol=1e-6):
         raise ValueError("Multires detail differs on the staged surface")
 
 
@@ -310,7 +322,8 @@ def _apply(obj, state, *, verify=False):
             surface = _coords(obj)
             if surface.shape != points.shape:
                 raise ValueError("Multires surface has different vertex count")
-            if not np.allclose(surface, points, rtol=5e-7, atol=2e-7):
+            if not _close_surface(surface, points, rtol=5e-7, atol=2e-7):
+                del surface
                 reshape(obj, mod, points)
                 if verify:
                     _verify_surface(obj, points)
