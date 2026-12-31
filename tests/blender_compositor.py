@@ -265,7 +265,8 @@ def nested():
     key = next(k for k in updated if k.endswith("/image"))
     reject(target, {**updated, key: "Missing"})
     reject(target, {**updated, "0/g99/node": 0.0})
-    duplicate = first(target).nodes.new("CompositorNodeGroup")
+    external = bpy.data.node_groups.new("External", "CompositorNodeTree")
+    duplicate = external.nodes.new("CompositorNodeGroup")
     duplicate.node_tree = child.node_tree
     try:
         compositor.apply(target, None)
@@ -273,7 +274,7 @@ def nested():
         pass
     else:
         raise AssertionError("Detached a shared nested compositor")
-    first(target).nodes.remove(duplicate)
+    bpy.data.node_groups.remove(external)
     assert updated == compositor.capture(target)
     animated = child.node_tree.nodes["Exposure"].inputs["Exposure"]
     animated.keyframe_insert("default_value", frame=1)
@@ -295,6 +296,149 @@ def nested():
         group = first(restored).nodes["Grade 9"].node_tree.nodes["Subgroup"]
         assert group.node_tree["local"] == 42
     print("Nested compositor groups, overrides, renames, images and persistence passed")
+
+
+def instance(tree, source, name, value):
+    node = tree.nodes.new("CompositorNodeGroup")
+    node.name = name
+    node.node_tree = source.node_tree
+    node.inputs["Stops"].default_value = value
+    return node
+
+
+def instances():
+    """Each shared tree has one definition and distinct per-instance defaults."""
+    source = bpy.context.scene
+    target = bpy.data.scenes.new("Instances")
+    tree, output = create(source)
+    left = nested_group(tree, "Left")
+    right = instance(tree, left, "Right", -1.5)
+    inner = nested_group(left.node_tree, "Inside")
+    plate = instance(tree, inner, "Plate", 1.0)
+    image = inner.node_tree.nodes.new("CompositorNodeImage")
+    image.image = bpy.data.images.new("Plate image", width=4, height=4, alpha=True)
+    inner.node_tree.links.new(image.outputs[0], inner.node_tree.nodes["Exposure"].inputs[0])
+    left.node_tree.links.new(inner.outputs[0], left.node_tree.nodes["Exposure"].inputs[0])
+    tree.links.new(plate.outputs[0], left.inputs[0])
+    tree.links.new(left.outputs[0], right.inputs[0])
+    tree.links.new(right.outputs[0], output.inputs[0])
+    base = transfer(source, target)
+    rows = base["layout"][0][-1]
+    assert len(rows) == 4 and rows[2:] == [[0, "Right", 1], [1, "Inside", 2]]
+    assert len([k for k in base if k.endswith("/image")]) == 1
+    assert compositor.images(target) == {"Plate image": image.image}
+    received = first(target)
+    grade = received.nodes["Left"].node_tree
+    nested_tree = received.nodes["Plate"].node_tree
+    assert grade != left.node_tree and grade == received.nodes["Right"].node_tree
+    assert nested_tree != inner.node_tree and nested_tree == grade.nodes["Inside"].node_tree
+    assert grade.users == nested_tree.users == 2
+    assert received.nodes["Right"].inputs["Stops"].default_value == -1.5
+    assert received.nodes["Plate"].inputs["Stops"].default_value == 1.0
+    assert grade.nodes["Inside"].inputs["Stops"].default_value == 0.375
+    grade["project_note"] = "local"
+    nested_tree.use_fake_user = True
+    groups = len(bpy.data.node_groups)
+
+    # Editing a nested definition through one reference updates every
+    # instance, without overwriting an independent override on another.
+    right.inputs["Stops"].default_value = 1.5
+    nested_tree.nodes["Exposure"].inputs["Exposure"].default_value = -0.75
+    conflicts = set()
+    merged = sync.merge("compositor/Main", base, wire(compositor.capture(source)),
+                        wire(compositor.capture(target)), conflicts, mesh)
+    assert not conflicts
+    for scene in source, target:
+        compositor.apply(scene, merged)
+        assert compositor.capture(scene) == merged
+        main = first(scene).nodes
+        assert main["Right"].inputs["Stops"].default_value == 1.5
+        for key in ("Left", "Right"):
+            child = main[key].node_tree.nodes["Inside"].node_tree
+            assert child == main["Plate"].node_tree
+            assert child.nodes["Exposure"].inputs["Exposure"].default_value == -0.75
+    left.node_tree.interface.items_tree[-1].name = "Stops renamed"
+    for i in range(6):
+        right.name = "A" if i % 2 == 0 else "Right"
+        current = transfer(source, target)
+        assert received.nodes[right.name].node_tree == grade
+        assert received.nodes[right.name].inputs["Stops renamed"].default_value == 1.5
+        assert grade["project_note"] == "local" and len(bpy.data.node_groups) == groups
+    assert current["layout"][0][-1][2:] == rows[2:]
+
+    # A bad alias, self-cycle, cross-branch cycle or missing dependency
+    # must neither change the live graph nor strand preview data.
+    for ref in (0, 1, 3, -1, True, 1.5, "2", None):
+        invalid = wire(current)
+        invalid["layout"][0][-1][-1][-1] = ref
+        assert not compositor.valid_merge(invalid)
+        reject(target, invalid)
+    invalid = wire(current)
+    invalid["layout"][0][-1][1][3]["Back"] = "CompositorNodeGroup"
+    invalid["layout"][0][-1].append([2, "Back", 1])
+    assert not compositor.valid_merge(invalid)
+    reject(target, invalid)
+    invalid = wire(current)
+    invalid["layout"][0][-1].append(rows[-1])
+    reject(target, invalid)
+    for _ in range(3):
+        invalid = wire(current)
+        invalid[next(k for k in invalid if k.endswith("/image"))] = "Missing"
+        reject(target, invalid)
+    assert compositor.capture(target) == current
+
+    # Split the first alphabetical entry. The unchanged instance must
+    # retain its own local ID even when it comes later in the layout.
+    split = left.node_tree.copy()
+    left.node_tree = split
+    split.nodes["Exposure"].label = "Split"
+    transfer(source, target)
+    separate = received.nodes["Left"].node_tree
+    assert separate != grade and separate.nodes["Exposure"].label == "Split"
+    assert received.nodes["Right"].node_tree == grade
+    assert separate.nodes["Inside"].node_tree == nested_tree
+    assert not grade.nodes["Exposure"].label and nested_tree.users == 4
+    left.node_tree = right.node_tree
+    # A detached branch is now an external owner, even without scene users.
+    try:
+        compositor.capture(source)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Detached external owner was ignored")
+    bpy.data.node_groups.remove(split)
+    inner.node_tree.nodes["Exposure"].label = "New"
+    final = transfer(source, target)
+    assert separate.users == 0 and separate.nodes["Inside"].node_tree == nested_tree
+    assert not nested_tree.nodes["Exposure"].label
+    assert received.nodes["Right"].node_tree == received.nodes["Left"].node_tree == grade
+    fresh = received.nodes["Plate"].node_tree
+    assert fresh != nested_tree and fresh == grade.nodes["Inside"].node_tree
+    assert fresh.nodes["Exposure"].label == "New"
+    # A renamed parent can hold a reference also used outside its branch.
+    # Reuse it instead of leaving a new orphan for every label change.
+    wrapper = nested_group(tree, "Wrapper")
+    instance(wrapper.node_tree, inner, "Via alias", -0.75)
+    transfer(source, target)
+    held = received.nodes["Wrapper"].node_tree
+    groups = len(bpy.data.node_groups)
+    for i in range(6):
+        wrapper.name = f"Wrapper {i}"
+        final = transfer(source, target)
+        assert received.nodes[wrapper.name].node_tree == held
+        assert held.nodes["Via alias"].node_tree == fresh
+        assert len(bpy.data.node_groups) == groups
+    with tempfile.TemporaryDirectory() as work:
+        path = str(Path(work) / "instances.blend")
+        bpy.context.preferences.filepaths.file_preview_type = "NONE"
+        assert bpy.ops.wm.save_as_mainfile(filepath=path, check_existing=False) == {"FINISHED"}
+        assert bpy.ops.wm.open_mainfile(filepath=path, load_ui=False) == {"FINISHED"}
+        target = bpy.data.scenes["Instances"]
+        assert compositor.capture(target) == final
+        restored = first(target)
+        assert restored.nodes["Left"].node_tree == restored.nodes["Right"].node_tree
+        assert restored.nodes["Left"].node_tree["project_note"] == "local"
+    print("Repeated compositor instances, split, rejoin and external isolation passed")
 
 
 def group_limits():
@@ -325,6 +469,34 @@ def group_limits():
         assert compositor.capture(source) == compositor.capture(target)
 
     over_limit(deepest)
+    # A shallow first occurrence must not hide a ninth level on another
+    # path. Check counts after expansion rather than distinct node trees.
+    extra = nested_group(root, "Short")
+    alias = instance(extra.node_tree, root.nodes["L/0"], "Deep", 0.0)
+
+    def rejected():
+        try:
+            compositor.capture(source)
+        except ValueError:
+            return
+        raise AssertionError("Exceeded expanded graph limits")
+
+    rejected()
+    extra.node_tree.nodes.remove(alias)
+    root.nodes.remove(extra)
+    aliases = [instance(root, root.nodes["L/0"], f"Duplicate {i}", 0.0) for i in range(3)]
+    transfer(source, target)  # Four instances of eight groups each.
+    fifth = instance(root, root.nodes["L/0"], "Fifth", 0.0)
+    rejected()
+    root.nodes.remove(fifth)
+    padding = [deepest.nodes.new("NodeReroute") for _ in range(106)]
+    rejected()  # Fewer than 150 unique nodes but over 512 expanded nodes.
+    for unused in padding:
+        deepest.nodes.remove(unused)
+    for duplicate in aliases:
+        root.nodes.remove(duplicate)
+    transfer(source, target)
+    print("Expanded compositor instance depth and size limits passed")
     for i in range(24):
         nested_group(root, f"Branch {i:02}")
     state = transfer(source, target)
@@ -522,3 +694,5 @@ if __name__ == "__main__":
     nested()
     bpy.ops.wm.read_factory_settings(use_empty=False)
     group_limits()
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    instances()

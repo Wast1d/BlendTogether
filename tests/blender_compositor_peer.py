@@ -7,7 +7,7 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from peer_race import p, barrier, start, race
-from blender_compositor import create, first, nested_group
+from blender_compositor import create, first, instance, nested_group
 from blend_together import compositor, register, textures, unregister
 
 
@@ -28,8 +28,11 @@ def run():
         tree.links.new(light.outputs[0], grade.inputs[0])
         subgraph = nested_group(tree, "Finishing")
         tree.links.new(grade.outputs[0], subgraph.inputs[0])
-        tree.links.new(subgraph.outputs[0], target.inputs[0])
+        copy = instance(tree, subgraph, "Second pass", -0.5)
+        tree.links.new(subgraph.outputs[0], copy.inputs[0])
+        tree.links.new(copy.outputs[0], target.inputs[0])
         nested = nested_group(subgraph.node_tree, "Foreground")
+        instance(tree, nested, "Matte control", 0.125)
         matte = nested.node_tree.nodes.new("CompositorNodeImage")
         matte.name = "Matte"
         matte.image = bpy.data.images.new("Matte", width=4, height=4, alpha=True)
@@ -83,6 +86,28 @@ def run():
     assert inner.node_tree.nodes["Grade"].inputs["Contrast"].default_value == 0.875
     assert first(scene).nodes["Grade"].inputs["Contrast"].default_value == 0.375
     assert compositor.capture(scene) == room.replica.server["compositor/Main"]
+
+    def overrides():
+        tree = first(scene)
+        nodes = tree.nodes
+        if p.host:
+            nodes["Finishing"].inputs["Stops"].default_value = 0.625
+        else:
+            nodes["Second pass"].inputs["Stops"].default_value = -0.25
+        tree.update_tag()
+
+    race("overrides", overrides)
+    nodes = first(scene).nodes
+    assert nodes["Finishing"].node_tree == nodes["Second pass"].node_tree
+    assert nodes["Finishing"].inputs["Stops"].default_value == 0.625
+    assert nodes["Second pass"].inputs["Stops"].default_value == -0.25
+    matte = nodes["Matte control"]
+    assert matte.node_tree == nodes["Second pass"].node_tree.nodes["Foreground"].node_tree
+    assert matte.inputs["Stops"].default_value == 0.125
+    assert matte.node_tree.nodes["Grade"].inputs["Contrast"].default_value == 0.875
+    assert compositor.capture(scene) == room.replica.server["compositor/Main"]
+    print(p.role, "Repeated compositor references and independent overrides passed", flush=True)
+
     # Paint neighbouring pixels inside the same tile on both the root plate
     # and a nested image. Each response can replace the original data-block.
     def images():
