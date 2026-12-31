@@ -7,7 +7,7 @@ import hashlib
 import bpy
 import numpy as np
 
-from . import mesh
+from . import mesh, shapes
 
 MAX_VERTS = 2_000_000
 MAX_LEVELS = 8
@@ -33,10 +33,20 @@ def modifier(obj):
     return next((m for m in obj.modifiers if m.type == "MULTIRES"), None)
 
 
+def _check_keys(data):
+    keys = data.shape_keys
+    if keys:
+        shapes._guard(keys)
+        shapes._layout(list(keys.key_blocks.keys()), len(data.vertices))
+        if not keys.use_relative or not keys.key_blocks:
+            raise ValueError("Multires requires relative shape keys")
+
+
 def _check(obj, level):
-    if (obj.type != "MESH" or obj.library or obj.data.library or obj.data.shape_keys or
+    if (obj.type != "MESH" or obj.library or obj.data.library or
             obj.data.is_editmode or obj.data.users - int(obj.data.use_fake_user) != 1):
-        raise ValueError("Multires requires a local single-user mesh without shape keys")
+        raise ValueError("Multires requires a local single-user mesh")
+    _check_keys(obj.data)
     if any(m.type != "MULTIRES" for m in obj.modifiers) or len(obj.modifiers) > 1:
         raise ValueError("Use a standalone Multires modifier")
     mod = modifier(obj)
@@ -57,7 +67,7 @@ def _identity(data):
 
 
 @contextmanager
-def temporary(data):
+def temporary(data, *, remove=True):
     """Use only owned data. No user selection, active layer or mode changes."""
     obj = bpy.data.objects.new(".BlendTogether-surface", data)
     try:
@@ -65,7 +75,7 @@ def temporary(data):
         yield obj
     finally:
         bpy.data.objects.remove(obj, do_unlink=True)
-        if not data.users:
+        if remove and not data.users:
             bpy.data.meshes.remove(data)
 
 
@@ -111,6 +121,11 @@ def _cage(data):
     data.vertices.foreach_get("co", values)
     if not np.isfinite(values).all():
         raise ValueError("Non-finite Multires cage")
+    if data.shape_keys:
+        basis = np.empty_like(values)
+        shapes._points(data.shape_keys.reference_key).foreach_get("co", basis)
+        if not np.array_equal(basis, values):
+            raise ValueError("Multires cage differs from the reference shape")
     return values
 
 
@@ -127,7 +142,18 @@ def _reference(state, cage):
 def _set_cage(data, positions):
     # Call only on temporary data or a single-user mesh in Object Mode.
     data.vertices.foreach_set("co", positions)
+    if data.shape_keys:
+        shapes._points(data.shape_keys.reference_key).foreach_set("co", positions)
+        data.shape_keys.update_tag()
     data.update()
+
+
+def _isolate_basis(obj):
+    # Evaluate grids independently of the current sliders, animation and
+    # local active key. Never send these transient view settings to peers.
+    if obj.data.shape_keys:
+        obj.active_shape_key_index = 0
+        obj.show_only_shape_key = True
 
 
 def _stable_blocks(state, points, previous):
@@ -164,16 +190,19 @@ def _capture(obj, mod, previous, *, private=False):
              "cage": previous.get("cage") or mesh._pack(cage),
              "settings": {key: getattr(mod, key) for key in OPTIONS + LEVELS if hasattr(mod, key)}}
     if private:
+        _isolate_basis(obj)
         if frame is not None:
             _set_cage(obj.data, frame)
         mod.levels = mod.total_levels
         points = _coords(obj)
-    elif frame is None:
+    elif frame is None and not obj.data.shape_keys:
         points = _surface(obj, mod)
     else:
         with temporary(obj.data.copy()) as proxy:
             _clone(proxy, mod)
-            _set_cage(proxy.data, frame)
+            _isolate_basis(proxy)
+            if frame is not None:
+                _set_cage(proxy.data, frame)
             points = _coords(proxy)
     state["topology"] = [identity, mod.total_levels, len(points)]
     _stable_blocks(state, points, previous)
@@ -247,7 +276,9 @@ def _apply(obj, state):
         if k in settings and hasattr(mod, k):
             setattr(mod, k, settings[k])
     shown = mod.show_viewport
+    active, pinned = obj.active_shape_key_index, obj.show_only_shape_key
     try:
+        _isolate_basis(obj)
         mod.show_viewport = True
         with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[obj],
                                        selected_editable_objects=[obj]):
@@ -273,6 +304,9 @@ def _apply(obj, state):
     finally:
         if frame is not None:
             _set_cage(obj.data, cage)
+        if obj.data.shape_keys:
+            obj.active_shape_key_index = active
+            obj.show_only_shape_key = pinned
         mod.show_viewport = shown
         for k in LEVELS:
             setattr(mod, k, min(settings[k], mod.total_levels))

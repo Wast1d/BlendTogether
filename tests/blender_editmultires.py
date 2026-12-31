@@ -112,4 +112,85 @@ def run():
     print("Edit Mode Multires, concurrent cage and sculpt, corrupt updates and persistence passed")
 
 
+def combined():
+    bpy.ops.mesh.primitive_cube_add()
+    obj = bpy.context.object
+    target = bpy.data.objects.new("Detail target keyed", obj.data.copy())
+    bpy.context.scene.collection.objects.link(target)
+    mod = target.modifiers.new("Detail", "MULTIRES")
+    with bpy.context.temp_override(active_object=target, object=target, selected_objects=[target],
+                                   selected_editable_objects=[target]):
+        for _ in range(3):
+            assert bpy.ops.object.multires_subdivide(modifier=mod.name) == {"FINISHED"}
+    surface = sculpt._coords(target)
+    surface[0, 0] += 0.125
+    surface[290, 2] += 0.25
+    sculpt.reshape(target, mod, surface)
+    base = sculpt.capture(target)
+
+    obj.vertex_groups.new(name="Weights").add([1], 0.5, "REPLACE")
+    obj.shape_key_add(name="Basis")
+    smile = obj.shape_key_add(name="Smile")
+    smile.data[1].co.x += 0.25
+    smile.value = 0.375
+    child = obj.shape_key_add(name="Child", from_mix=False)
+    child.relative_key = smile
+    child.data[2].co.z -= 0.125
+    obj.active_shape_key_index = 1
+    initial = mesh.capture(obj.data)
+    sculpt.apply(obj, base)
+    unchanged(mesh.capture(obj.data), initial)
+    unchanged(sculpt.capture(obj, base), base)
+    assert obj.active_shape_key_index == 1 and not obj.show_only_shape_key
+
+    surface[10, 0] += 0.25
+    sculpt.reshape(target, mod, surface)
+    update = sculpt.capture(target, base)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.verts.ensure_lookup_table()
+    bm.verts[1].co.x += 0.25
+    bmesh.update_edit_mesh(obj.data, destructive=False)
+    local_pos = tuple(bm.verts[1].co)
+    unchanged(sculpt.capture(obj, base), base)
+    with editmultires._snapshot(obj, bm) as copy:
+        local = mesh.capture(copy)
+    assert editmultires.can_apply(obj, update)
+    sculpt.apply(obj, update)
+    assert bpy.context.mode == "EDIT_MESH" and obj.active_shape_key_index == 1
+    assert tuple(bm.verts[1].co) == local_pos
+    assert bm.verts[1][bm.verts.layers.deform.active][0] == 0.5
+    with editmultires._snapshot(obj, bm) as copy:
+        unchanged(mesh.capture(copy), local)
+    unchanged(sculpt.capture(obj, update), update)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    unchanged(mesh.capture(obj.data), local)
+    unchanged(sculpt.capture(obj, update), update)
+    assert smile.value == 0.375 and child.relative_key == smile
+
+    # Change Basis too so sculpted detail is received in a different frame.
+    obj.active_shape_key_index = 0
+    bpy.ops.object.mode_set(mode="EDIT")
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.verts.ensure_lookup_table()
+    bm.verts[2].co.x += 0.5
+    bmesh.update_edit_mesh(obj.data, destructive=False)
+    unchanged(sculpt.capture(obj, update), update)
+    with editmultires._snapshot(obj, bm) as copy:
+        local = mesh.capture(copy)
+    sculpt.apply(obj, base)
+    assert bpy.context.mode == "EDIT_MESH" and obj.active_shape_key_index == 0
+    bpy.ops.object.mode_set(mode="OBJECT")
+    unchanged(mesh.capture(obj.data), local)
+    unchanged(sculpt.capture(obj, base), base)
+    obj.active_shape_key_index = 1
+    obj.show_only_shape_key = True
+    sculpt.apply(obj, update)
+    unchanged(mesh.capture(obj.data), local)
+    unchanged(sculpt.capture(obj, update), update)
+    assert obj.active_shape_key_index == 1 and obj.show_only_shape_key
+    print("Combined Multires, shape keys and vertex weights passed")
+
+
 run()
+combined()

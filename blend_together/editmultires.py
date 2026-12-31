@@ -12,9 +12,10 @@ from . import mesh, sculpt
 def _check(obj, state=None):
     if (obj.type != "MESH" or obj.mode != "EDIT" or obj.library or obj.override_library
             or not obj.is_editable or obj.data.library or obj.data.override_library
-            or not obj.data.is_editable or obj.data.shape_keys or not obj.data.is_editmode
+            or not obj.data.is_editable or not obj.data.is_editmode
             or obj.data.users - int(obj.data.use_fake_user) != 1):
-        raise ValueError("Multires needs an editable single-user cage without shape keys")
+        raise ValueError("Multires needs an editable single-user cage")
+    sculpt._check_keys(obj.data)
     mod = sculpt.modifier(obj)
     if not mod or mod.is_external or len(obj.modifiers) != 1:
         raise ValueError("Use a standalone Multires modifier with embedded grids")
@@ -25,6 +26,9 @@ def _check(obj, state=None):
            for op in w.modal_operators):
         raise ValueError("Waiting for the active operator to finish")
     bm = bmesh.from_edit_mesh(obj.data)
+    if obj.data.shape_keys and (len(bm.verts) != len(obj.data.vertices) or
+            list(bm.verts.layers.shape.keys()) != list(obj.data.shape_keys.key_blocks.keys())):
+        raise ValueError("Multires shape key layout changed")
     if not bm.faces or len(bm.verts) > sculpt.MAX_VERTS:
         raise ValueError("Unsupported Multires cage")
     if state is not None:
@@ -49,12 +53,22 @@ def can_apply(obj, state):
 
 
 @contextmanager
-def _snapshot(bm):
+def _snapshot(obj, bm):
     # to_mesh carries Blender's hidden MDisps layer, including the artist's
     # sculpted detail. Do not construct this mesh from public attributes.
-    data = bpy.data.meshes.new(".BlendTogether-grids")
+    keyed = bool(obj.data.shape_keys)
+    data = obj.data.copy() if keyed else bpy.data.meshes.new(".BlendTogether-grids")
     try:
-        bm.to_mesh(data)
+        if keyed:
+            # Blender flushes relative-key offsets into the BMesh on export.
+            # Use a private copy and retain the key UIDs of the original.
+            trial = bm.copy()
+            try:
+                trial.to_mesh(data)
+            finally:
+                trial.free()
+        else:
+            bm.to_mesh(data)
         yield data
     finally:
         bpy.data.meshes.remove(data, do_unlink=False)
@@ -62,8 +76,7 @@ def _snapshot(bm):
 
 def capture(obj, previous=None):
     bm, mod = _check(obj)
-    with sculpt.temporary(bpy.data.meshes.new(".BlendTogether-grids")) as proxy:
-        bm.to_mesh(proxy.data)
+    with _snapshot(obj, bm) as data, sculpt.temporary(data, remove=False) as proxy:
         sculpt._check(proxy, mod.total_levels)
         clone = sculpt._clone(proxy, mod)
         for key in sculpt.LEVELS:
@@ -71,7 +84,7 @@ def capture(obj, previous=None):
         return sculpt._capture(proxy, clone, previous, private=True)
 
 
-def _commit(data, bm, source, target):
+def _commit(obj, bm, source, target):
     # Retain the local selection, hidden points, active face and history.
     # A complete source mesh remains available in case of a failed import.
     domains = {bmesh.types.BMVert: 0, bmesh.types.BMEdge: 1, bmesh.types.BMFace: 2}
@@ -80,10 +93,11 @@ def _commit(data, bm, source, target):
     history = [(domains[type(e)], e.index) for e in bm.select_history]
     active = bm.faces.active.index if bm.faces.active else None
     mode = bm.select_mode.copy()
+    active_key = obj.active_shape_key_index if source.shape_keys else 0
 
     def load(snapshot):
         bm.clear()
-        bm.from_mesh(snapshot)
+        bm.from_mesh(snapshot, use_shape_key=bool(snapshot.shape_keys), shape_key_index=active_key)
         bm.select_mode = mode
         sequences = (bm.verts, bm.edges, bm.faces)
         for elements in sequences:
@@ -93,7 +107,7 @@ def _commit(data, bm, source, target):
         for domain, index in history:
             bm.select_history.add(sequences[domain][index])
         bm.normal_update()
-        bmesh.update_edit_mesh(data, loop_triangles=True, destructive=True)
+        bmesh.update_edit_mesh(obj.data, loop_triangles=True, destructive=True)
 
     try:
         load(target)
@@ -107,13 +121,13 @@ def apply(obj, state):
     if not state:
         raise ValueError("Multires removal requires Object Mode")
     bm, mod = _check(obj, state)
-    with _snapshot(bm) as source, sculpt.temporary(source.copy()) as target:
+    with _snapshot(obj, bm) as source, sculpt.temporary(source.copy()) as target:
         clone = sculpt._clone(target, mod)
         changed = sculpt._apply(target, state)
         if changed:
             if mesh.capture(source, owner_index={}) != mesh.capture(target.data, owner_index={}):
                 raise ValueError("Multires reshape changed the base cage")
-            _commit(obj.data, bm, source, target.data)
+            _commit(obj, bm, source, target.data)
         mod.name = clone.name
         for key in sculpt.OPTIONS + sculpt.LEVELS:
             if hasattr(mod, key) and getattr(mod, key) != getattr(clone, key):
