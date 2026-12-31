@@ -26,7 +26,9 @@ def _check(obj, state=None):
            for op in w.modal_operators):
         raise ValueError("Waiting for the active operator to finish")
     bm = bmesh.from_edit_mesh(obj.data)
-    if obj.data.shape_keys and (len(bm.verts) != len(obj.data.vertices) or
+    # Native edits resize the BMesh before the original Mesh. Snapshot its
+    # current layers on a copy rather than requiring the previous cage size.
+    if obj.data.shape_keys and (
             list(bm.verts.layers.shape.keys()) != list(obj.data.shape_keys.key_blocks.keys())):
         raise ValueError("Multires shape key layout changed")
     if not bm.faces or len(bm.verts) > sculpt.MAX_VERTS:

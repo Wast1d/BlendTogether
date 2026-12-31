@@ -253,7 +253,24 @@ def apply(obj, state):
     _apply(obj, state)
 
 
-def _apply(obj, state):
+def _subdivide(obj, mod, level):
+    with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[obj],
+                                   selected_editable_objects=[obj]):
+        for _ in range(level - mod.total_levels):
+            if "FINISHED" not in bpy.ops.object.multires_subdivide(modifier=mod.name):
+                raise ValueError("Multires subdivision failed")
+    if mod.total_levels != level:
+        raise ValueError("Unexpected Multires level count")
+    mod.levels = level
+
+
+def _verify_surface(obj, points):
+    actual = _coords(obj)
+    if actual.shape != points.shape or not np.allclose(actual, points, rtol=2e-6, atol=1e-6):
+        raise ValueError("Multires detail differs on the staged surface")
+
+
+def _apply(obj, state, *, verify=False):
     signature, level, n = state["topology"]
     _check(obj, level)
     if signature != _identity(obj.data) or type(n) is not int or not 0 < n <= MAX_VERTS:
@@ -280,14 +297,7 @@ def _apply(obj, state):
     try:
         _isolate_basis(obj)
         mod.show_viewport = True
-        with bpy.context.temp_override(active_object=obj, object=obj, selected_objects=[obj],
-                                       selected_editable_objects=[obj]):
-            for _ in range(level - mod.total_levels):
-                if "FINISHED" not in bpy.ops.object.multires_subdivide(modifier=mod.name):
-                    raise ValueError("Multires subdivision failed")
-        if mod.total_levels != level:
-            raise ValueError("Unexpected Multires level count")
-        mod.levels = level
+        _subdivide(obj, mod, level)
         if frame is not None:
             # Reshape exactly once, in the reference frame. Reprojecting
             # through a second high surface loses detail at extraordinary
@@ -299,7 +309,11 @@ def _apply(obj, state):
                 raise ValueError("Multires surface has different vertex count")
             if not np.allclose(surface, points, rtol=5e-7, atol=2e-7):
                 reshape(obj, mod, points)
+                if verify:
+                    _verify_surface(obj, points)
                 return True
+        elif verify:
+            _verify_surface(obj, points)
         return False
     finally:
         if frame is not None:
