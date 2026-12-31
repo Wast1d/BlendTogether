@@ -92,22 +92,23 @@ def _welcome(state):
     return result
 
 
-def stroke_indices(old, new):
-    """Map new strokes to surviving old ones, keeping selection local.
-    Geometry blocks are immutable strings in both modern and legacy rows."""
-    def identity(row):
-        if isinstance(row, dict):
-            return row.get("points")
-        if isinstance(row, list) and len(row) == 4:
-            return row[2]
-        return row
+def _stroke_identity(row):
+    # Geometry blocks are immutable strings in both modern and legacy rows.
+    if isinstance(row, dict):
+        return row.get("points")
+    if isinstance(row, list) and len(row) == 4:
+        return row[2]
+    return row
 
+
+def stroke_indices(old, new):
+    """Map new strokes to surviving old ones, keeping selection local."""
     positions = {}
     for i in reversed(range(len(old))):
-        positions.setdefault(identity(old[i]), []).append(i)
+        positions.setdefault(_stroke_identity(old[i]), []).append(i)
     indices = []
     for row in new:
-        candidates = positions.get(identity(row))
+        candidates = positions.get(_stroke_identity(row))
         indices.append(candidates.pop() if candidates else None)
     # A point edit changes the packed geometry. Retain the old index unless
     # another stroke has already claimed it by exact geometry.
@@ -118,9 +119,47 @@ def stroke_indices(old, new):
     return indices
 
 
+def _erase_strokes(original, left, right):
+    """Combine exact ordered deletions with a second deletion or pure append.
+
+    A complete clear, duplicated source geometry, reorder, partial stroke
+    edit or missing common anchor remains a conflict. Never use positional
+    selection fallbacks to infer identity after erasure.
+    """
+    if not left or not right:
+        return None
+    positions = {}
+    for i, row in enumerate(original):
+        key = _stroke_identity(row)
+        if not isinstance(key, str) or key in positions:
+            return None
+        positions[key] = i
+    keep = set(range(len(original)))
+    tail = []
+    for rows in (left, right):
+        if len(rows) >= len(original):
+            if rows[:len(original)] != original:
+                return None
+            tail = rows[len(original):]
+            for row in tail:
+                key = _stroke_identity(row)
+                if not isinstance(key, str) or key in positions:
+                    return None
+            continue
+        indices = []
+        for row in rows:
+            key = _stroke_identity(row)
+            i = positions.get(key) if isinstance(key, str) else None
+            if i is None or original[i] != row or (indices and i <= indices[-1]):
+                return None
+            indices.append(i)
+        keep.intersection_update(indices)
+    if not keep:
+        return None
+    return [row for i, row in enumerate(original) if i in keep] + tail
+
+
 def merge_drawing(base, local, remote, conflicts, topic):
-    # Erasure and reordering are structural. Do not silently resurrect a
-    # deleted line or apply a point edit to a different stroke.
     if not all(isinstance(d, dict) and isinstance(d.get("strokes"), list)
                for d in (local, remote)):
         return None
@@ -136,7 +175,8 @@ def merge_drawing(base, local, remote, conflicts, topic):
     left, right = local["strokes"], remote["strokes"]
     n = len(original)
     if len(left) < n or len(right) < n:
-        return None
+        rows = _erase_strokes(original, left, right)
+        return None if rows is None else {**remote, "strokes": rows}
     for rows in (left, right):
         if rows[:n] != original and any(
                 src is not None and src != i for i, src in enumerate(stroke_indices(original, rows))):
@@ -171,7 +211,7 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
     structural = ("topology", "shape_layout", "cage") if is_mesh else {
         "compositor": ("layout",), "group": ("layout",), "notes": ("count",), "object": ("kind",),
         "texture": ("layout",), "skin": ("layout", "groups"), "rig": ("rest",),
-        "lattice": ("layout",), "curve": ("layout",), "font": ("layout",), "pencil": ("layout",),
+        "lattice": ("layout",), "curve": ("layout",), "font": ("layout",), "pencil": ("layout", "tree"),
     }.get(topic.partition("/")[0], ())
     if (base is None or local is None or remote is None or
             any(base.get(k) != local.get(k) or base.get(k) != remote.get(k)

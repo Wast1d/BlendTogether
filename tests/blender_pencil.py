@@ -103,6 +103,31 @@ def test_wire_replication():
     assert join("Last", stored, revision + 1).server == snapshot()
 
 
+def test_erasure_merge():
+    topic, frame = "pencil/Board", "f:0:1"
+
+    def snapshot(strokes):
+        return {"layout": ["Ink"], frame: {"type": "KEYFRAME", "strokes": list(strokes)}}
+
+    for old, left, right, expected in (
+        ("ABCD", "ABD", "ABCDE", "ABDE"),
+        ("ABCD", "AD", "ACD", "AD"),
+        ("ABCD", "BD", "BC", "B"),
+        ("ABCD", "B", "CD", None),       # no shared anchor
+        ("ABCD", "", "ABCDE", None),     # complete clear
+        ("ABCD", "ADC", "ABCDE", None),  # reordering
+        ("ABBD", "ABD", "ABBDE", None),  # ambiguous survivors
+        ("ABCD", "ABD", "ABCDC", None),  # duplicated erased stroke
+        ("ABCD", "ABD", "ABcD", None),   # erased stroke edited
+    ):
+        for ours, theirs in ((left, right), (right, left)):
+            conflicts = set()
+            merged = sync.merge(topic, snapshot(old), snapshot(ours), snapshot(theirs),
+                                conflicts, None)
+            assert conflicts == ({topic} if expected is None else set())
+            assert merged == snapshot(theirs if expected is None else expected)
+
+
 def test_selection_and_cache():
     data = pencil.blocks().new("Source selection")
     target = pencil.blocks().new("Selection")
@@ -189,6 +214,126 @@ def test_cached_replay():
             row[3]["cyclic"] = 1
         reject(pencil.apply, dst, forged, forged)
         assert state(dst) == expected
+
+
+def test_tree_limits():
+    data = pencil.blocks().new("Tree limits")
+    parent = None
+    for i in range(16):
+        parent = data.layer_groups.new("Level " + str(i), parent_group=parent)
+    layer = data.layers.new("Leaf", layer_group=parent)
+    before = copy(data, pencil.blocks().new("Tree limit target"))
+    bad = deepcopy(before)
+    bad["tree"][0][0] = bad["tree"][1][1] = "é" * (pencil.penciltree.NAME_BYTES // 2 + 1)
+    reject(pencil.apply, data, bad)
+    assert state(data) == before
+    group = data.layer_groups.new("Too deep", parent_group=parent)
+    data.layers.move_to_layer_group(layer, group)
+    reject(pencil.capture, data)
+
+
+def test_hierarchy():
+    from tempfile import TemporaryDirectory
+    source = pencil.blocks().new("Grouped")
+    target = pencil.blocks().new("Grouped target")
+    obj = bpy.data.objects.new("Grouped pencil", target)
+    bpy.context.scene.collection.objects.link(obj)
+    lines = source.layer_groups.new("Lines/Art")
+    clean = source.layer_groups.new("Clean", parent_group=lines)
+    stroke = source.layers.new("Ink", layer_group=clean)
+    line(stroke.frames.new(1).drawing, 3, 10)
+    stroke.tint_color = (1, 0, 0)
+    stroke.tint_factor = 0.75
+    stroke.radius_offset = 0.125
+    stroke.pass_index = 9
+    bottom = source.layers.new("Base")
+    bottom.tint_color = (0, 1, 0)
+    bottom.tint_factor = 0.5
+    bottom.pass_index = 3
+    line(bottom.frames.new(4).drawing, 5, 5)
+    source.layers.new("Guide", layer_group=lines)
+    lines.hide, clean.lock, clean.use_masks, lines.use_onion_skinning = True, True, False, False
+    if hasattr(lines, "color_tag"):
+        lines.color_tag = "COLOR3"
+    source.layers.new("Overlay")
+    empty = source.layer_groups.new("Empty", parent_group=lines)
+    if bpy.app.version < (4, 5, 0):
+        reject(pencil.capture, source)
+        source.layer_groups.remove(empty)
+    else:
+        source.layer_groups.move_bottom(empty)
+    if bpy.app.version >= (5, 2, 0):
+        stroke.mask_layers.add(bottom).invert = True
+        stroke.mask_layers.add(source.layers["Guide"]).hide = True
+        stroke.use_masks = True
+    before = copy(source, target)
+    assert target.layers["Ink"].parent_group.parent_group.name == "Lines/Art"
+    assert target.layer_groups["Lines/Art"].hide and target.layer_groups["Clean"].lock
+    if "masks" in before:
+        assert target.layers["Ink"].use_masks
+        assert target.layers["Ink"].mask_layers[0].invert
+        assert target.layers["Ink"].mask_layers[1].hide
+    # Invalid trees, settings or masks must not change any drawings.
+    for field in ("duplicate", "parent", "flag", "unknown", "mask cycle", "mask reference"):
+        bad = deepcopy(before)
+        bad["l:0"]["opacity"] = 0.125
+        if field == "duplicate":
+            bad["tree"][1][0] = bad["tree"][0][0]
+        if field == "parent":
+            bad["tree"][0][1] = "Clean"
+        if field == "flag":
+            bad["g:0"]["hide"] = 1
+        if field == "unknown":
+            bad["g:0"]["select"] = True
+        if field == "mask cycle":
+            bad["masks"] = {"Base": [True, [["Ink", False, False]]],
+                            "Ink": [True, [["Base", False, False]]]}
+        if field == "mask reference":
+            bad["masks"] = {"Ink": [True, [["Missing", False, False]]]}
+        reject(pencil.apply, target, bad)
+        assert before == state(target)
+    target.layer_groups.active = target.layer_groups["Clean"]
+    target.layers["Ink"].frames[0].select = True
+    if "masks" in before:
+        target.layers["Ink"].mask_layers.active_mask_index = 1
+    # Only the group hierarchy changes, not the flattened layer list.
+    source.layer_groups.move_to_layer_group(clean, None)
+    source.layer_groups.move_bottom(clean)
+    regrouped = copy(source, target, before)
+    assert regrouped["layout"] == before["layout"] and regrouped["tree"] != before["tree"]
+    # Invert the group hierarchy and move a layer across a group boundary.
+    source.layer_groups.move_to_layer_group(lines, clean)
+    source.layers.move_to_layer_group(bottom, lines)
+    source.layers.move_bottom(bottom)
+    source.layer_groups.move_bottom(clean)
+    source.layer_groups["Lines/Art"].hide = False
+    if "masks" in before:
+        source.layers["Ink"].mask_layers[0].hide = True
+    after = copy(source, target, regrouped)
+    assert target.layer_groups.active.name == "Clean"
+    assert target.layers["Ink"].frames[0].select
+    if "masks" in before:
+        assert target.layers["Ink"].mask_layers.active_mask_index == 1
+    with TemporaryDirectory() as work:
+        path = str(Path(work) / "drawing.blend")
+        bpy.context.preferences.filepaths.file_preview_type = "NONE"
+        assert bpy.ops.wm.save_as_mainfile(filepath=path, check_existing=False) == {"FINISHED"}
+        assert bpy.ops.wm.open_mainfile(filepath=path, load_ui=False) == {"FINISHED"}
+        target = bpy.data.objects["Grouped pencil"].data
+        assert state(target) == after
+    # Removing groups must preserve retained drawings and local frame selection.
+    target.layers.active = target.layers["Ink"]
+    flat = pencil.blocks().new("Flat")
+    for name in target.layers.keys():
+        layer = flat.layers.new(name)
+        if name == "Ink":
+            line(layer.frames.new(1).drawing, 3, 10)
+        if name == "Base":
+            line(layer.frames.new(4).drawing, 5, 5)
+    copy(flat, target, after)
+    assert not target.layer_groups and target.layers.active.name == "Ink"
+    assert target.layers["Ink"].frames[0].select and not target.layers["Ink"].mask_layers
+    print("Grease Pencil hierarchy, masks, persistence and selection passed")
 
 
 def native_brush():
@@ -316,6 +461,9 @@ def run():
 
 
 if bpy.app.version >= (4, 3, 0):
+    test_hierarchy()
+    test_tree_limits()
+    test_erasure_merge()
     test_wire_replication()
     test_selection_and_cache()
     test_cached_capture()

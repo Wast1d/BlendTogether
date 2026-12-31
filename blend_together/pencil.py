@@ -11,7 +11,7 @@ import math
 import bpy
 import numpy as np
 
-from . import mesh, sync
+from . import mesh, penciltree, sync
 
 _MAX_LAYERS = 128
 _MAX_FRAMES = 4096
@@ -51,17 +51,18 @@ def _guard(data):
         raise ValueError("Expected editable local Grease Pencil data")
     known = {"tint_color": "FLOAT_COLOR", "radius_offset": "FLOAT", "pass_index": "INT"}
     custom = any(known.get(a.name) != a.data_type for a in data.attributes)
-    if data.layer_groups or custom or any(
+    if custom or any(
             ob.type == "GREASEPENCIL" and ob.data == data and ob.vertex_groups
             for ob in bpy.data.objects):
-        raise ValueError("Grease Pencil groups, custom layer data and weights are local")
+        raise ValueError("Grease Pencil custom layer data and weights are local")
     if len(data.layers) > _MAX_LAYERS:
         raise ValueError("Too many Grease Pencil layers")
 
 
 def _validate_layout(names):
     if (not isinstance(names, list) or len(names) > _MAX_LAYERS or
-            any(not isinstance(n, str) or not n or "\0" in n or len(n.encode()) > 127 for n in names)
+            any(not isinstance(n, str) or not n or "\0" in n or len(n.encode()) > penciltree.NAME_BYTES
+                for n in names)
             or len(set(names)) != len(names)):
         raise ValueError("Invalid Grease Pencil layer layout")
 
@@ -235,11 +236,12 @@ def capture(data, previous=None, *, _buffers=None):
     layout = data.layers.keys()
     _validate_layout(layout)
     state = {"layout": layout, "depth": data.stroke_depth_order}
+    penciltree.capture(data, state)
     counts = [0, 0]
     frames = 0
     for i, layer in enumerate(data.layers):
-        if layer.parent or layer.mask_layers:
-            raise ValueError("Parented and masked Grease Pencil layers are local")
+        if layer.parent:
+            raise ValueError("Parented Grease Pencil layers are local")
         props = {}
         for k in _LAYER:
             v = getattr(layer, k)
@@ -326,6 +328,7 @@ def _plan(state, current, buffers):
     for i in range(len(layout)):
         _layer(state.get(f"l:{i}"))
     fields = state.keys() - {"depth", "layout", *(f"l:{i}" for i in range(len(layout)))}
+    fields -= penciltree.validate(state)
     if len(fields) > _MAX_FRAMES:
         raise ValueError("Too many Grease Pencil keyframes")
     budget = [_MAX_STROKES, _MAX_POINTS]
@@ -416,22 +419,8 @@ def apply(data, state, previous=None):
         return
     layout = state["layout"]
     layers = data.layers
-    if data.animation_data and current["layout"] != layout:
-        raise ValueError("Coordinate changes to animated Grease Pencil layers locally")
-    active = layers.active.name if layers.active else None
+    penciltree.apply(data, state, current)
     data.stroke_depth_order = state["depth"]
-    if current["layout"] != layout:
-        for name in current["layout"]:
-            if name not in layout:
-                layers.remove(layers[name])
-        for name in layout:
-            if name not in layers:
-                layers.new(name, set_active=False)
-        if layers.keys() != layout:
-            for name in layout:
-                layers.move_top(layers[name])
-        if layout:
-            layers.active = layers.get(active) if active in layout else layers[0]
     for i, name in enumerate(layout):
         layer = layers[name]
         for k, value in state[f"l:{i}"].items():

@@ -13,6 +13,7 @@ assert bpy.app.background and not bpy.data.filepath and not bpy.app.online_acces
 assert bpy.app.version >= (4, 3, 0), "Benchmark requires modern Grease Pencil"
 
 BASELINE = "--" in sys.argv and sys.argv[-2] == "--baseline"
+GROUPED = "--" in sys.argv and "--grouped" in sys.argv[sys.argv.index("--") + 1:]
 ROOT = Path(sys.argv[-1]).resolve() if BASELINE else Path(__file__).resolve().parents[1]
 assert (ROOT / "blend_together" / "scene.py").is_file()
 sys.path.insert(0, str(ROOT))
@@ -44,6 +45,8 @@ def receiver(baseline):
     s.link = SimpleNamespace(pending=True)
     s.interval = 0.04
     s.awaiting_seed = False
+    s.reconnecting = 0
+    s.failed_cages = {}
     s.next_capture = 0
     s.next_full = float('inf')
     s.deferred = {}
@@ -67,7 +70,16 @@ def benchmark(total, frames, op):
     target = pencil.blocks().new('Ink')
     obj = bpy.data.objects.new('Ink', target)
     bpy.context.scene.collection.objects.link(obj)
-    layer = source.layers.new('Lines')
+    if GROUPED:
+        root = source.layer_groups.new("Page")
+        inner = source.layer_groups.new("Panel", parent_group=root)
+        guide = source.layers.new("Guide", layer_group=root)
+        layer = source.layers.new("Lines", layer_group=inner)
+        if bpy.app.version >= (5, 2, 0):
+            layer.mask_layers.add(guide).invert = True
+            layer.use_masks = True
+    else:
+        layer = source.layers.new('Lines')
     stroke_count = total//frames
     for j in range(frames):
         fill(layer.frames.new(j+1).drawing, stroke_count, stroke_count, j*stroke_count)
@@ -124,7 +136,7 @@ def benchmark(total, frames, op):
             samples.append((b-a, c-b, marks[1]-marks[0], e-c))
     results = dict(zip(['capture_ms','encode_ms','apply_ms','receiver_ms'],
                        [round(median(seq)/1e6, 3) for seq in zip(*samples)]))
-    data = dict(strokes=total, frames=frames, action=op, wire_bytes=len(raw), decompressions=decoded, **results)
+    data = dict(grouped=GROUPED, strokes=total, frames=frames, action=op, wire_bytes=len(raw), decompressions=decoded, **results)
     print("AUDIT", json.dumps(data), flush=True)
     bpy.data.objects.remove(obj, do_unlink=True)
     pencil.blocks().remove(target)

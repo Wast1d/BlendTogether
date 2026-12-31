@@ -9,6 +9,7 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_advanced as peer
+from peer_race import race
 from blend_together import register, ui, unregister
 from blend_together.scene import pencil
 
@@ -68,7 +69,16 @@ def seed():
         ink.color = (0.25, 0.125, 0, 1)
         ink.fill_color = (1, 0.75, 0.125, 1)
         data.materials.append(mat)
-    layer = data.layers.new("Ink", set_active=True)
+    if LEGACY:
+        layer = data.layers.new("Ink", set_active=True)
+    else:
+        folder = data.layer_groups.new("Pages")
+        group = data.layer_groups.new("Panel", parent_group=folder)
+        guide = data.layers.new("Guide", layer_group=folder)
+        layer = data.layers.new("Ink", set_active=True, layer_group=group)
+        if bpy.app.version >= (5, 2, 0):
+            layer.mask_layers.add(guide).invert = True
+            layer.use_masks = True
     layer.opacity = 0.75
     stroke(layer.frames.new(1), 0)
 
@@ -89,6 +99,10 @@ def run():
     data = obj.data
     assert offsets(data) == [0] and data.layers["Ink"].opacity == 0.75
     assert lines(data)[0].material_index == 1
+    if not LEGACY:
+        assert data.layers["Ink"].parent_group.parent_group.name == "Pages"
+        if bpy.app.version >= (5, 2, 0):
+            assert data.layers["Ink"].mask_layers["Guide"].invert
     ink = data.materials[1].grease_pencil
     assert ink and tuple(ink.fill_color) == (1, 0.75, 0.125, 1)
     if "show_fill" in ink.bl_rna.properties:
@@ -126,6 +140,11 @@ def run():
     peer.signal("pause")
     peer.wait("pause", False)
     start = room.replica.revision
+    if not LEGACY:
+        if peer.host:
+            data.layer_groups["Pages"].use_onion_skinning = False
+        elif bpy.app.version >= (5, 2, 0):
+            data.layers["Ink"].mask_layers["Guide"].hide = True
     stroke(first(data), 10 if peer.host else 20)
     room.process([], time.monotonic())
     assert room.replica.waiting
@@ -135,6 +154,30 @@ def run():
                sorted(offsets(data)) == [5, 10, 20] and not room.replica.waiting)
     assert room.replica.server[TOPIC] == pencil.capture(data)
     assert not room.replica.conflicts, room.replica.conflicts
+    if not LEGACY:
+        assert not data.layer_groups["Pages"].use_onion_skinning
+        if bpy.app.version >= (5, 2, 0):
+            mask = data.layers["Ink"].mask_layers["Guide"]
+            assert mask.hide and mask.invert and data.layers["Ink"].use_masks
+        print(peer.role, "live nested Grease Pencil groups and versioned masks passed", flush=True)
+    # The entire stroke is erased while another editor draws at the end.
+    def erase(offset):
+        index = offsets(data).index(offset)
+        if LEGACY:
+            first(data).strokes.remove(lines(data)[index])
+        else:
+            first(data).drawing.remove_strokes(indices=[index])
+        data.update_tag()
+
+    for name, operation, expected in (
+        ("erase-append", lambda: erase(5) if peer.host else stroke(first(data), 40), [10, 20, 40]),
+        ("append-erase", lambda: stroke(first(data), 50) if peer.host else erase(10), [20, 40, 50]),
+        ("erase-erase", lambda: erase(20 if peer.host else 40), [50]),
+    ):
+        race(name, operation)
+        assert sorted(offsets(data)) == expected and obj.mode == PAINT
+        assert room.replica.server[TOPIC] == pencil.capture(data)
+    print(peer.role, "live concurrent whole-stroke erasure and drawing passed", flush=True)
     peer.signal("combined")
     peer.wait("combined")
     if not peer.host:
