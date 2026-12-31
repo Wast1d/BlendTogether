@@ -120,6 +120,61 @@ def test_rebase(data):
     print("Three sequential rebases of four concurrent extrusions preserved every island")
 
 
+def test_mixed_faces():
+    # Keep untouched triangles, quads and UVs between two separate n-gons.
+    obj = bpy.context.object
+    data = obj.data = bpy.data.meshes.new("Rings")
+    vertices, faces = [], []
+    for i, size in enumerate((5, 3, 4, 17)):
+        faces.append(list(range(len(vertices), len(vertices) + size)))
+        for theta in np.arange(size) * (2 * np.pi / size):
+            vertices.append((i * 4 + np.cos(theta), np.sin(theta), 0.0))
+    data.from_pydata(vertices, [], faces)
+    data.update()
+    uv = data.uv_layers.new(name="UVMap")
+    for i, item in enumerate(uv.uv):
+        item.vector = (i / 64, 0.5)
+    base = mesh.capture(data)
+    left = edit(1, x=0)
+    mesh.apply(data, base, left)
+    right = edit(-1, x=12)
+    mesh.apply(data, base, right)
+    final = topomerge.merge(base, left, right)
+    assert final and final == topomerge.merge(base, right, left)
+    mesh.apply(data, final, base)
+    assert mesh.capture(data) == final
+    # Each extrusion of a disconnected polygon retains the bottom cap.
+    assert len(data.vertices) == 51 and len(data.polygons) == 28, final["topology"]["counts"]
+    for polygon in data.polygons:
+        if 3 <= polygon.center.x <= 9:
+            for index in polygon.loop_indices:
+                expected = data.loops[index].vertex_index / 64
+                assert tuple(data.uv_layers[0].uv[index].vector) == (expected, 0.5)
+    print("Triangle, quad and n-gon topology preserved through two native extrusions")
+
+
+def test_points():
+    def state(values):
+        data = bpy.data.meshes.new("Points")
+        try:
+            data.from_pydata([(x, 0, 0) for x in values], [], [])
+            data.update()
+            return mesh.capture(data)
+        finally:
+            bpy.data.meshes.remove(data)
+
+    original = state([1, 2, 3, 4])
+    a, b = state([1, 2, 3]), state([2, 3, 4])
+    assert topomerge.merge(original, a, b) == state([2, 3])
+    a, b = state([0, 1, 2, 3, 4]), state([1, 2, 3, 4, 5])
+    assert topomerge.merge(original, a, b) == state([0, 1, 2, 3, 4, 5])
+    assert topomerge.merge(original, a, state([-0.0, 1, 2, 3, 4])) is None
+    # Label IDs must not conflate an edit with the surviving prefix.
+    assert topomerge.merge(original, a, state([1, 2, 3, 0])) is None
+    bad = {**a, "topology": {"counts": [250_001, 0, 0, 0], "data": ""}}
+    assert topomerge.merge(original, bad, b) is None
+    print("Loose vertex insertions, deletions, signed zero collision and size guard passed")
+
 def run():
     assert bpy.app.background and not bpy.data.filepath
     data = bpy.context.object.data
@@ -188,6 +243,8 @@ def run():
     test_rebase(data)
     bpy.ops.wm.read_factory_settings(use_empty=False)
     test_layers(bpy.context.object.data)
+    test_mixed_faces()
+    test_points()
 
 
 run()

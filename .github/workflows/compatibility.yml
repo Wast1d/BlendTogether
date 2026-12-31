@@ -89,7 +89,7 @@ jobs:
           done
       - name: Two simultaneous Blender clients
         run: |
-          for peer in blender_peer.py blender_advanced.py blender_surface_peer.py blender_motion_peer.py blender_modeling_peer.py blender_presence_peer.py blender_ink_peer.py blender_shared_peer.py blender_pipeline_peer.py blender_conflict_peer.py blender_protected_peer.py blender_dense_peer.py blender_resume_peer.py blender_topology_peer.py blender_compositor_peer.py; do
+          for peer in blender_peer.py blender_advanced.py blender_surface_peer.py blender_motion_peer.py blender_modeling_peer.py blender_presence_peer.py blender_ink_peer.py blender_shared_peer.py blender_pipeline_peer.py blender_conflict_peer.py blender_protected_peer.py blender_dense_peer.py blender_resume_peer.py blender_topology_peer.py blender_compositor_peer.py blender_dense_topology_peer.py; do
             python tests/duet.py "$RUNNER_TEMP/blender/blender" "$peer"
           done
       - name: Simultaneous joins, reconnects and concurrent editing

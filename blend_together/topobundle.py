@@ -31,22 +31,14 @@ def _keys(state):
     return result
 
 
-def _identities(keys):
-    # Extruding a non-Basis key can create points coincident only in Basis.
-    # Require exact correspondence across every layer in this case.
-    columns = np.concatenate(tuple(keys.values()), axis=1)
-    return (row.tobytes() for row in columns)
-
-
 def _identity(geometry):
     topology = geometry["topology"]
     counts = topology["counts"]
     return [counts, sha256(mesh._unpack(topology["data"], mesh._topology_bytes(counts))).hexdigest()]
 
 
-def _skin(skins, meshes, states, rows, result):
+def _skin(skins, meshes, plan, result):
     original = skins[0]
-    order = [list(s.rows["POINT"]) for s in states]
     groups = original["groups"]
     for skin, geometry in zip(skins, meshes):
         if (skin["groups"] != groups or skin["modifiers"] != original["modifiers"]
@@ -54,44 +46,39 @@ def _skin(skins, meshes, states, rows, result):
                 or set(skin) != {"groups", "layout", "modifiers", *("group/" + n for n in groups)}):
             raise ValueError("Incompatible skin layout")
     output = {"groups": groups, "modifiers": original["modifiers"], "layout": _identity(result)}
-    indices = {k: i for i, k in enumerate(rows["POINT"])}
     total = 0
-    streams = [rig._weight_blocks(s, len(o)) for s, o in zip(skins, order)]
+    streams = [rig._weight_blocks(s, len(surface.rows["POINT"])) for s, surface in zip(skins, plan.states)]
+    dtype = np.dtype([("vertex", "<u4"), ("weight", "<f4")])
     for blocks in zip(*streams, strict=True):
         name, lock, _ = blocks[0]
         if any(locked != lock for _, locked, _ in blocks):
             raise ValueError("Group lock changed")
-        base, left, right = ({points[i]: w for i, w in rig._PAIR.iter_unpack(raw)}
-                             for points, (_, _, raw) in zip(order, blocks))
-        weights = []
-        for point in base.keys() | left.keys() | right.keys():
-            before, x, y = base.get(point), left.get(point), right.get(point)
-            if point not in indices:
-                if any(point in s.rows["POINT"] and w != before for s, w in zip(states[1:], (x, y))):
-                    raise ValueError("Deleted vertex painted concurrently")
-                continue
-            if x != before and y != before and x != y:
-                raise ValueError("Conflicting vertex weights")
-            value = y if x == before else x
-            if value is not None:
-                weights.append((indices[point], value))
-        total += len(weights)
+        # Work only on this group's members. A dense points x groups array
+        # can exceed memory even for a sparse, small character rig.
+        pairs = [np.frombuffer(raw, dtype) for _, _, raw in blocks]
+        ids = [s.rows["POINT"][pair["vertex"]] for s, pair in zip(plan.states, pairs)]
+        points, indices = np.unique(np.concatenate(ids), return_inverse=True)
+        weights = np.full((3, len(points)), -1, "<f4")
+        for values, source, pair in zip(weights, topo._split(indices.ravel(), [len(a) for a in ids]), pairs):
+            values[source] = pair["weight"]
+        before, x, y = weights
+        destination = plan.final.index["POINT"][points]
+        removed = destination < 0
+        for source, values in zip(plan.states[1:], (x, y)):
+            if np.any(removed & (source.index["POINT"][points] >= 0) & (values != before)):
+                raise ValueError("Deleted vertex painted concurrently")
+        if np.any(~removed & (x != before) & (y != before) & (x != y)):
+            raise ValueError("Conflicting vertex weights")
+        value = np.where(x == before, y, x)
+        selected = np.flatnonzero(~removed & (value >= 0))
+        total += len(selected)
         if total > rig._MAX_WEIGHTS:
             raise ValueError("Too many merged weights")
-        data = bytearray()
-        for pair in sorted(weights):
-            data.extend(rig._PAIR.pack(*pair))
-        output["group/" + name] = [lock, len(weights), mesh._pack(data)]
+        selected = selected[np.argsort(destination[selected])]
+        data = np.empty(len(selected), dtype)
+        data["vertex"], data["weight"] = destination[selected], value[selected]
+        output["group/" + name] = [lock, len(data), mesh._pack(data)]
     return output
-
-
-def _faces(states, rows):
-    sources = {}
-    for branch, state in enumerate(states[1:]):
-        for i, (face, verts) in enumerate(state.rows["FACE"].items()):
-            if rows["FACE"].get(face) == verts:
-                sources.setdefault(face, (branch, i))
-    return [sources[face] for face in rows["FACE"]]
 
 
 def merge(key, bundles):
@@ -110,39 +97,27 @@ def merge(key, bundles):
                 not metadata[0] == metadata[1] == metadata[2]):
             return None
         layout = layouts[0]
-        keyed_ids = any(layers and len({p.tobytes() for p in layers["kp:0:"]}) != len(layers["kp:0:"])
-                        for layers in keys)
-        face_ids, states = {}, []
-        for geometry, layers in zip(meshes, keys):
-            shot = topo._Snapshot(geometry, layout, face_ids, states[0] if states else None,
-                                  _identities(layers) if keyed_ids else None)
-            if layers and not np.array_equal(layers["kp:0:"], shot.layers[None]):
-                return None
-            shot.layers.update(layers)
-            states.append(shot)
-        original, a, b = states
-        if not (a.structural or b.structural) or not a.touched.isdisjoint(b.touched):
-            return None
-        if a.touched and b.touched and min(a.touched) > min(b.touched):
-            a, b = b, a
-        rows = topo._combine(original, a, b)
-        count = len(rows["POINT"])
+        plan = topo.Plan(meshes, layout, keys)
+        count = plan.topology["counts"][0]
         shapes._layout(metadata[0]["shape_layout"], count)
         if count * len(keys[0]) * 12 > topo._LAYER_LIMIT:
             return None
-        geometry = topo._encode(states, rows, layout, keys[0], keyed_ids)
+        geometry = plan.encode()
         geometry.update(metadata[0])
-        if keyed_ids and len(set(_identities(_keys(geometry)))) != count:
-            return None
         result = {key: geometry}
         for topic in bundles[0].keys() - {key}:
             values = [b[topic] for b in bundles]
             if topic.startswith("skin/"):
-                result[topic] = _skin(values, meshes, states, rows, geometry)
+                result[topic] = _skin(values, meshes, plan, geometry)
             elif topic.startswith("multires/"):
                 from . import gridstructure
+                # The native grid transfer can reuse exact polygon IDs when
+                # all matching points also have unambiguous Basis positions.
+                tables = None
+                if not plan.moved and not plan.keyed_ids:
+                    tables = tuple(s.face_map() for s in (*plan.states, plan.final))
                 result[topic] = gridstructure.merge(geometry, *meshes[1:], *values[1:],
-                                                    _faces(states, rows), meshes[0], values[0])
+                                                    plan.faces(), meshes[0], values[0], face_maps=tables)
                 if result[topic] is None:
                     return None
             else:

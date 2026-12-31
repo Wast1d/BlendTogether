@@ -27,7 +27,8 @@ def signal(key):
 
 
 def until(label, condition, pump=True):
-    end = time.monotonic() + (45 if label in ("ready", "initial state") else 18)
+    timeout = 45 if label in ("ready", "initial state") else 18
+    end = time.monotonic() + int(os.environ.get("BT_TEST_TIMEOUT", timeout))
     while not condition():
         if pump:
             session.tick()

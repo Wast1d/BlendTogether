@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Measure two opposing native extrusions on copies of a dense Blender grid."""
+from pathlib import Path
+import sys
+import time
+
+import bmesh
+import bpy
+import numpy as np
+
+args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+root = Path(args[0]).resolve() if args else Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root))
+from blend_together import editmesh, editstructure, editweights, mesh, rig, sculpt, topobundle
+
+KEY, SKIN, DETAIL = "mesh/Grid", "skin/Grid", "multires/Grid"
+
+
+def sample(obj, previous):
+    state = editmesh.capture(obj.data, previous[KEY])
+    result = {KEY: state, SKIN: editweights.capture(obj, state)}
+    if DETAIL in previous:
+        result[DETAIL] = sculpt.capture(obj, previous[DETAIL])
+    return result
+
+
+def branch(original, previous, sign):
+    bpy.ops.object.select_all(action="DESELECT")
+    obj = original.copy()
+    obj.data = original.data.copy()
+    bpy.context.scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+    obj.select_set(True)
+    obj.active_shape_key_index = 0
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_mode(type="FACE")
+    bpy.ops.mesh.select_all(action="DESELECT")
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.faces.ensure_lookup_table()
+    face = bm.faces[0 if sign < 0 else -1]
+    face.select_set(True)
+    bm.faces.active = face
+    bmesh.update_edit_mesh(obj.data)
+    assert bpy.ops.mesh.extrude_region_move(
+        TRANSFORM_OT_translate={"value": (0, 0, sign)}) == {"FINISHED"}
+    return obj, sample(obj, previous)
+
+
+def run(cuts, detail):
+    assert bpy.app.background and not bpy.data.filepath
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=cuts, y_subdivisions=cuts, size=6)
+    obj = bpy.context.object
+    if detail:
+        mod = obj.modifiers.new("Relief", "MULTIRES")
+        assert bpy.ops.object.multires_subdivide(modifier=mod.name) == {"FINISHED"}
+        coords = sculpt._coords(obj)
+        coords[len(coords) // 2, 2] += 0.05
+        sculpt.reshape(obj, mod, coords)
+    obj.shape_key_add(name="Basis")
+    smile = obj.shape_key_add(name="Smile", from_mix=False)
+    count = len(obj.data.vertices)
+    smile.data[count // 2].co.z = 0.125
+    obj.vertex_groups.new(name="Skin").add(list(range(count)), 0.375, "REPLACE")
+    base = {KEY: mesh.capture(obj.data), SKIN: rig.capture_skin(obj)}
+    if detail:
+        base[DETAIL] = sculpt.capture(obj)
+    _, left = branch(obj, base, -1)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    recipient, right = branch(obj, base, 1)
+    started = time.perf_counter()
+    result = topobundle.merge(KEY, (base, left, right))
+    duration = time.perf_counter() - started
+    print("Dense merge", root.name, count, "vertices, Multires", detail, "ms", round(duration * 1000, 1),
+          "merged", result is not None, flush=True)
+    assert result is not None
+    assert result[KEY]["topology"]["counts"][0] == count + 8
+    started = time.perf_counter()
+    editstructure.apply(recipient.data, result[KEY], right[KEY], result[SKIN], right[SKIN],
+                        result.get(DETAIL))
+    print("Dense receive ms", round((time.perf_counter() - started) * 1000, 1), flush=True)
+    assert recipient.mode == "EDIT" and sample(recipient, result) == result
+    bpy.ops.object.mode_set(mode="OBJECT")
+    assert mesh.capture(recipient.data) == result[KEY]
+    assert rig.capture_skin(recipient) == result[SKIN]
+    positions = np.empty((count + 8, 3), "<f4")
+    recipient.data.vertices.foreach_get("co", positions.ravel())
+    assert np.count_nonzero(positions[:, 2] == -1) == np.count_nonzero(positions[:, 2] == 1) == 4
+    assert recipient.data.shape_keys.key_blocks[1].data[count // 2].co.z == 0.125
+    assert len(result[SKIN]["groups"]) == 1 and result[SKIN]["group/Skin"][1] == count + 8
+    if detail:
+        assert sculpt.capture(recipient, result[DETAIL]) == result[DETAIL]
+    print("Dense native merge and readback passed", flush=True)
+
+
+if __name__ == "__main__":
+    run(int(args[1]) if len(args) > 1 else 225, "--multires" in args)

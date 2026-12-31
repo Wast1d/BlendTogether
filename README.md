@@ -4,11 +4,11 @@
 
 Sculpt one side of a model while another artist works on its surface, lights or camera. BlendTogether is a self-hosted Blender extension. It runs a small room server from Blender, shows who is working on which object and exchanges edits over a private network. The extension requires no account or external Python packages.
 
-**0.8.0 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.8 uses protocol 6. Update every client **and the standalone relay** to 0.8.0. An incompatible extension or relay will refuse the connection.
+**0.8.1 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.8 uses protocol 6. Use 0.8.1 on every client for dense topology merges. The standalone relay is unchanged from 0.8.0. Peers must use the same protocol and Blender major.minor.
 
 ## First session
 
-1. Download **blend_together-0.8.0.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.8.0). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
+1. Download **blend_together-0.8.1.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.8.1). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
 2. Enable **Allow Online Access** under **Preferences → System**. Use the same Blender major and minor version on every machine, for example 5.3.x. Open separate copies of the same .blend with matching assets and names. Start in Object Mode.
 3. In the 3D Viewport or Shader Editor, press **N → Together**. Set a display name. The host enters their own private VPN IPv4 or trusted LAN IPv4, selects **Host a room** and then **Copy invitation**. For two instances on one computer, leave 127.0.0.1. If prompted by your firewall, allow only the intended private network.
 4. Send the invitation privately. Guests choose **Paste invitation → Join room**. Joining can replace matching objects, geometry and materials. Local-only objects are left alone. Check the people list and any skipped items.
@@ -51,7 +51,7 @@ The default sampling interval is **0.04 s**. Change **Interval (s)** in the Toge
 - Move, scale or rotate existing objects. Other clients can follow your gesture. Canceling it sends the restored transform. Incoming edits wait while a transform is in progress.
 - Add a lattice and a **Lattice** modifier on a mesh. Select the cage as the modifier target. Moving cage points in Edit Mode updates the evaluated mesh on the other client. Different points merge independently. Resize a cage one artist at a time.
 - Select the same ordinary cube on both computers and press **Tab** on each. Move different vertices or move one vertex along different axes. Each artist keeps their own selection and UV pins. On an unkeyed mesh with stable indices, a vertex transform can preview in batches of 16,384 points. The active vertex's region goes first and a complete sample follows confirmation or cancellation. Remote changes wait while a local tool owns the mesh.
-- Edit up to 250,000 vertices, 500,000 edges, 250,000 faces, 1,000,000 corners and 64 MiB of layers. All limits apply together, including the serialized room limit below. Concurrent connectivity changes have a separate budget of 100,000 vertices, 200,000 edges, 100,000 faces, 400,000 corners and 32 MiB of layers.
+- Edit up to 250,000 vertices, 500,000 edges, 250,000 faces, 1,000,000 corners and 64 MiB of layers. All limits apply together, including the serialized room limit below. Concurrent connectivity changes use these same geometry limits with a smaller budget of 32 MiB of layers and a separate 32 MiB of key coordinates per version. On dense cages, merging and rebuilding Multires can pause Blender for several seconds. Wait for both clients to finish before the next topology change.
 - To edit a character, select two existing shape keys on different clients or change weights on different points in one group. Key selection stays local. Shape edits publish between operations. Vertex group names and membership are shared. Use single-user meshes for weights.
 - On a mesh used by one object, try extruding opposite ends in Edit Mode. The extension sends the cage, relative keys, vertex groups and embedded Multires grids together. Keep the key and group lists, key relationships, modifiers, layer types and subdivision levels stable during an extrusion. Use the Basis key when changing connectivity with Multires. Custom normals and unsupported layers can prevent updates.
 
@@ -100,6 +100,6 @@ One server holds one room in memory. It accepts up to 32 connections and a seria
 
 The extension format targets Blender 4.2 and later. The [headless workflow](.github/workflows/compatibility.yml) checks the highest stable patch of every series from 4.2, including newly discovered series. It runs on pushes, pull requests, manual dispatch and Mondays at 05:37 UTC. A new release may need code changes. Check the latest run before upgrading. Keep everyone on one major.minor series per room.
 
-The [0.8.0 headless report in French](docs/verification-0.8.0-fr.md) covers the tested scenarios and limits. See [development and tests](docs/development.md) to build the ZIP, run a standalone relay or reproduce the two-client race.
+The [0.8.1 headless report in French](docs/verification-0.8.1-fr.md) covers the tested scenarios and limits. See [development and tests](docs/development.md) to build the ZIP, run a standalone relay or reproduce the two-client race.
 
 This is an independent implementation inspired by the collaboration problem explored by [Ubisoft Mixer](https://github.com/ubisoft/mixer). It does not use Mixer code or its protocol. Licensed under [GPL-3.0-or-later](LICENSE).

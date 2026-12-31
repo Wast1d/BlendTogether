@@ -1,10 +1,10 @@
 # BlendTogether en français
 
-[Tests de la version 0.8.0](verification-0.8.0-fr.md) · [Mesures de fluidité de la version 0.3.0](verification-0.3.0-fr.md)
+[Tests de la version 0.8.1](verification-0.8.1-fr.md) · [Mesures de fluidité de la version 0.3.0](verification-0.3.0-fr.md)
 
-[ZIP à installer](https://github.com/Wast1d/BlendTogether/releases/download/v0.8.0/blend_together-0.8.0.zip) · [Tests de compatibilité](https://github.com/Wast1d/BlendTogether/actions/workflows/compatibility.yml) · [Code source](../README.md)
+[ZIP à installer](https://github.com/Wast1d/BlendTogether/releases/download/v0.8.1/blend_together-0.8.1.zip) · [Tests de compatibilité](https://github.com/Wast1d/BlendTogether/actions/workflows/compatibility.yml) · [Code source](../README.md)
 
-**Version 0.8.0 alpha.** Installez la version 0.8.0 sur chaque poste et mettez également le relais autonome à jour. Le protocole 6 refuse les versions incompatibles. Travaillez sur des copies séparées et gardez une sauvegarde. À la connexion, les données du salon peuvent remplacer les objets, maillages et matériaux homonymes en mémoire.
+**Version 0.8.1 alpha.** Installez la version 0.8.1 sur chaque poste pour profiter de la fusion sur les grands maillages. Le relais autonome reste identique à celui de la 0.8.0. Utilisez le protocole 6 et la même série majeure et mineure de Blender. Travaillez sur des copies séparées et gardez une sauvegarde. À la connexion, les données du salon peuvent remplacer les objets, maillages et matériaux homonymes en mémoire.
 
 ## Installer et se connecter
 
@@ -80,7 +80,7 @@ Si les tentatives échouent, sauvegardez une copie séparée avant de vous recon
 - Les transformations, objets courants, matériaux, nœuds de shaders, UV, couleurs, masques, groupes de faces, lumières et caméras sont couverts en partie. Consultez le [tableau détaillé](../README.md#what-travels).
 - **Lattices** jusqu’à 32 000 points, avec interpolation, poids et modificateur sur les maillages. Les cages avec clés de forme ou données pondérées partagées restent exclues.
 - **Maillages en mode Édition** jusqu’à 250 000 sommets, 500 000 arêtes, 250 000 faces, 1 million de coins et 64 Mio de couches. Toutes les limites se cumulent avec celle du salon. Les normales personnalisées restent exclues.
-- **Fusion de deux changements de topologie** sur des zones séparées d’un maillage, jusqu’à 100 000 sommets, 200 000 arêtes, 100 000 faces, 400 000 coins et 32 Mio de couches. Le maillage doit appartenir à un seul objet pour fusionner les groupes, les clés relatives et le relief Multires. Les coordonnées des clés de chaque version doivent tenir dans 32 Mio pour cette fusion. Les sommets conservés doivent rester identifiables. Des changements simultanés sur une même zone peuvent déclencher un conflit.
+- **Fusion de deux changements de topologie** sur des zones séparées d’un maillage, jusqu’à 250 000 sommets, 500 000 arêtes, 250 000 faces, 1 000 000 de coins et 32 Mio de couches. Le maillage doit appartenir à un seul objet pour fusionner les groupes, les clés relatives et le relief Multires. Les coordonnées des clés de chaque version doivent tenir dans 32 Mio pour cette fusion. Ces limites s’appliquent aussi au résultat de la fusion. Sur les maillages denses, surtout avec Multires, Blender peut rester occupé plusieurs dizaines de secondes. Attendez la fin de la synchronisation sur les deux postes avant de continuer. Les sommets conservés doivent rester identifiables. Des changements simultanés sur une même zone peuvent déclencher un conflit.
 - **Clés de forme** en mode Édition sur une structure existante, dans la limite de 512 clés et 8 millions de points cumulés par maillage. Revenez en mode Objet pour modifier l’ordre ou les dépendances des clés. Les minutages absolus personnalisés restent locaux. Une suppression distante de clés non animées crée une copie du maillage nommée `BT Backup - …` avec utilisateur fictif. Sur un maillage à clés animées, seuls les ajouts en fin de liste sont permis pour les changements de structure.
 - **Caméra et contraintes** avec sélection de la caméra active, cible de mise au point, copie des transformations, limites, suivi et Child Of. Les piles mixtes contenant une contrainte non prise en charge restent locales.
 - **Courbes et texte** après la sortie du mode Édition. Les courbes Bézier, NURBS et polylignes classiques, le texte formaté et les matériaux sont pris en charge. Installez les mêmes polices sur les deux postes. Les surfaces, les profils personnalisés et les textes à plusieurs cadres restent locaux.
