@@ -53,7 +53,7 @@ def _corners(faces):
 
 
 class _Snapshot:
-    def __init__(self, state, layout, face_ids, base=None):
+    def __init__(self, state, layout, face_ids, base=None, identities=None):
         self.topology = state["topology"]
         counts = self.topology["counts"]
         _check_size(counts, layout)
@@ -63,6 +63,8 @@ class _Snapshot:
             raise ValueError("Empty mesh")
         position = mesh._read_positions(None, counts, state, None).reshape(nv, 3)
         coords = list(map(tuple, position.tolist()))
+        if identities is not None:
+            coords = [(*point, identity) for point, identity in zip(coords, identities, strict=True)]
         if len(set(coords)) != nv:
             raise ValueError("Coincident vertices")
         self.layers = {None: position}
@@ -170,8 +172,8 @@ def _remap(rows, keys):
     return np.fromiter((indices.get(k, -1) for k in keys), dtype=np.intp, count=len(keys))
 
 
-def _merge_layers(states, rows, layout):
-    fields = {None: "POINT", **{k: spec[0] for k, spec in layout.items()}}
+def _merge_layers(states, rows, layout, extra=()):
+    fields = {None: "POINT", **{k: spec[0] for k, spec in layout.items()}, **dict.fromkeys(extra, "POINT")}
     for domain in mesh._DOMAINS:
         names = [name for name, d in fields.items() if d == domain]
         if not names:
@@ -208,7 +210,7 @@ def _merge_layers(states, rows, layout):
             yield name, values
 
 
-def _encode(states, rows, layout):
+def _encode(states, rows, layout, extra=(), keyed_ids=False):
     counts = [len(rows[d]) for d in mesh._DOMAINS]
     _check_size(counts, layout)
     if not counts[0]:
@@ -224,12 +226,14 @@ def _encode(states, rows, layout):
             links.append(edge_ids[_edge(a, face[(i+1) % len(face)])])
     data = np.asarray(edges + corners + links + offsets, dtype="<i4")
     result = {"shape_layout": [], "topology": {"counts": counts, "data": mesh._pack(data)}}
-    for name, values in _merge_layers(states, rows, layout):
+    for name, values in _merge_layers(states, rows, layout, extra):
         if name is None:
-            if len(set(map(tuple, values.tolist()))) != counts[0]:
+            if not keyed_ids and len(set(map(tuple, values.tolist()))) != counts[0]:
                 raise ValueError("Merge creates coincident vertices")
             for start in range(0, counts[0], mesh.CHUNK):
                 result[f"p:{start // mesh.CHUNK}"] = mesh._pack(values[start:start+mesh.CHUNK])
+        elif name in extra:
+            mesh._position_blocks(result, values.ravel(), {}, name)
         else:
             result[name] = [*layout[name], mesh._pack(values.ravel())]
     return result

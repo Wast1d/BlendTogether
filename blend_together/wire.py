@@ -13,8 +13,8 @@ import ssl
 import struct
 import time
 
-PROTOCOL = 5
-LIMIT = 64 * 1024 * 1024
+PROTOCOL = 6
+LIMIT = 256 * 1024 * 1024
 BUDGET = 2 * 1024 * 1024
 HEADER = struct.Struct("!I")
 WOULD_BLOCK = (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError)
@@ -23,7 +23,7 @@ WOULD_BLOCK = (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError)
 def encode(message):
     data = json.dumps(message, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     if len(data) > LIMIT:
-        raise ValueError("Update exceeds 64 MiB. Reduce the scene and start a new room.")
+        raise ValueError("Update exceeds 256 MiB. Reduce the scene and start a new room.")
     return HEADER.pack(len(data)) + data
 
 
@@ -130,7 +130,7 @@ class Channel:
                     raise ValueError("Invalid frame size")
                 end = HEADER.size + size
                 if len(self.buffer) >= end:
-                    msg = json.loads(self.buffer[HEADER.size:end])
+                    msg = json.loads(str(memoryview(self.buffer)[HEADER.size:end], "utf-8"))
                     del self.buffer[:end]
                     if not isinstance(msg, dict):
                         raise ValueError("Invalid message")

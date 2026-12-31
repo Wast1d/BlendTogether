@@ -169,7 +169,7 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
     # be composed field by field. The first accepted version stays visible.
     is_mesh = topic.startswith(("mesh/", "multires/"))
     structural = ("topology", "shape_layout", "cage") if is_mesh else {
-        "group": ("layout",), "notes": ("count",), "object": ("kind",),
+        "compositor": ("layout",), "group": ("layout",), "notes": ("count",), "object": ("kind",),
         "texture": ("layout",), "skin": ("layout", "groups"), "rig": ("rest",),
         "lattice": ("layout",), "curve": ("layout",), "font": ("layout",), "pencil": ("layout",),
     }.get(topic.partition("/")[0], ())
@@ -233,6 +233,11 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
             merged.pop(key, None)
         else:
             merged[key] = ours
+    if topic.startswith("compositor/") and geometry is not None:
+        from . import compositor
+        if not compositor.valid_merge(merged):
+            conflicts.add(topic)
+            return remote
     return merged
 
 
@@ -287,6 +292,95 @@ class Replica:
             if local and local != result:
                 self.recovery.setdefault(key, local)
         return result
+
+    def structures(self, before, local, remote, affected, candidates):
+        """Resolve related mesh, weights and displacement data before field merges."""
+        result = {}
+        snapshots = (before, local, remote)
+        # Renaming or replacing the data-block moves the mesh topic while
+        # skin and grids keep their owner-based names. A simultaneous edit
+        # of that owner's old geometry cannot be replayed independently.
+        for obj in candidates:
+            if not obj.startswith("object/") or before.get(obj, {}).get("kind") != "MESH":
+                continue
+            refs = [s.get(obj, {}).get("data") for s in snapshots]
+            if refs[1] == refs[2] or not refs[0]:
+                continue
+            owner = obj[7:]
+            topics = {"mesh/" + name for name in refs if name}
+            topics.update("slots/" + name for name in refs if name)
+            topics.update(("skin/" + owner, "multires/" + owner))
+            if topics.isdisjoint(affected) and obj not in affected:
+                continue
+            if any(not any(s.get(k) != before.get(k) for k in topics) and ref == refs[0]
+                   for ref, s in zip(refs[1:], snapshots[1:])):
+                continue
+            current = "mesh/" + (refs[1] or refs[0])
+            self.conflicts.add(current)
+            for k in (current, "skin/" + owner, "multires/" + owner):
+                if k in local:
+                    self.recovery.setdefault(k, local[k])
+            result.update({k: remote.get(k) for k in topics if any(k in s for s in snapshots)})
+            result[obj] = remote.get(obj)
+            if refs[2] and all(obj in s for s in snapshots):
+                values = merge(obj, before[obj], local[obj], remote[obj], self.conflicts, self.geometry)
+                result[obj] = {**values, "data": refs[2]}
+        for key in candidates:
+            if not key.startswith("mesh/") or key in result:
+                continue
+            versions = tuple(s.get(key) for s in snapshots)
+            if (not all(versions) or
+                    versions[0].get("topology") == versions[1].get("topology") == versions[2].get("topology")):
+                continue
+            owners = [{k[7:] for k, v in state.items() if k.startswith("object/") and
+                       v.get("kind") == "MESH" and v.get("data") == key[5:]} for state in snapshots]
+            names = set.union(*owners)
+            topics = {key}
+            for owner in names:
+                for kind in ("skin/", "multires/"):
+                    if any(kind + owner in s for s in snapshots):
+                        topics.add(kind + owner)
+            if ((len(topics) == 1 and not any(v.get("shape_layout") for v in versions))
+                    or topics.isdisjoint(affected)):
+                continue
+            bundles = [{k: s[k] for k in topics if k in s} for s in snapshots]
+            base, ours, theirs = bundles
+            if ours == base or ours == theirs:
+                final = theirs
+            elif theirs == base:
+                final = ours
+            else:
+                final = None
+                if (self.geometry is not None and owners[0] == owners[1] == owners[2]
+                        and len(names) <= 1):
+                    from . import topobundle
+                    final = topobundle.merge(key, bundles)
+                if final is None:
+                    self.conflicts.add(key)
+                    for k, value in ours.items():
+                        self.recovery.setdefault(k, value)
+                    final = theirs
+            result.update({k: final.get(k) for k in topics})
+        return result
+
+    def _integrate(self, before, affected):
+        grouped = self.structures(before, self.wanted, self.server, affected, affected | self.pending)
+        changed = set()
+        for key in affected | grouped.keys():
+            local, remote = self.wanted.get(key), self.server.get(key)
+            final = (grouped[key] if key in grouped else
+                     self.reconcile(key, before.get(key), local, remote, before))
+            if final != local:
+                changed.add(key)
+                if final is None:
+                    self.wanted.pop(key, None)
+                else:
+                    self.wanted[key] = final
+            if final != remote:
+                self.pending.add(key)
+            else:
+                self.pending.discard(key)
+        return changed
 
     def observe(self, previous, current):
         # Blender may normalize values or lack a referenced data-block.
@@ -360,19 +454,7 @@ class Replica:
         self.client, self.revision = fresh.client, fresh.revision
         self.waiting = self.submitted = self.sent_state = None
         self.pending.clear()
-        touched = set()
-        for key in before.keys() | self.wanted.keys() | self.server.keys():
-            local, remote = self.wanted.get(key), self.server.get(key)
-            final = self.reconcile(key, before.get(key), local, remote, before)
-            if final != local:
-                touched.add(key)
-                if final is None:
-                    self.wanted.pop(key, None)
-                else:
-                    self.wanted[key] = final
-            if final != remote:
-                self.pending.add(key)
-        return touched
+        return self._integrate(before, before.keys() | self.wanted.keys() | self.server.keys())
 
     def receive(self, message):
         if message["type"] == "ack":
@@ -420,14 +502,4 @@ class Replica:
                 if self.wanted.get(key) == self.server.get(key):
                     self.pending.discard(key)
             return set()
-        changed = set()
-        for key in affected:
-            local = self.wanted.get(key)
-            final = self.reconcile(key, before.get(key), local, self.server.get(key), before)
-            if final != local:
-                changed.add(key)
-                if final is None:
-                    self.wanted.pop(key, None)
-                else:
-                    self.wanted[key] = final
-        return changed
+        return self._integrate(before, affected)

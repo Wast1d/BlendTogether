@@ -111,12 +111,8 @@ def capture(data, previous=None, *, buffer=None):
         len(bm.verts), len(bm.edges), len(bm.faces)]
     _check(data, bm, previous if same_counts else None)
     if data.shape_keys:
-        from . import editkeys
-        result = editkeys.capture(data, bm, previous)
-        if previous and (result["topology"] != previous["topology"]
-                         or result["shape_layout"] != previous["shape_layout"]):
-            raise ValueError("Changed key layout or topology requires Object Mode")
-        return result
+        from . import editstructure
+        return editstructure.capture(data, bm, previous)
     scratch = buffer.acquire() if buffer is not None else bpy.data.meshes.new(".BlendTogether-edit")
     try:
         # Export directly to a separate, unowned mesh. Do not construct a
@@ -124,10 +120,7 @@ def capture(data, previous=None, *, buffer=None):
         bm.to_mesh(scratch)
         if same_counts and len(scratch.loops) != previous["topology"]["counts"][3]:
             _check(data, bm)
-        result = mesh.capture(scratch, previous, owner_index={})
-        if (previous and result["topology"] != previous["topology"] and protected(data, bm)):
-            raise ValueError("Topology edits on weighted or Multires meshes require Object Mode")
-        return result
+        return mesh.capture(scratch, previous, owner_index={})
     finally:
         if buffer is None:
             bpy.data.meshes.remove(scratch, do_unlink=False)
@@ -246,42 +239,17 @@ def _write_attributes(edits):
             item[layer] = value
 
 
-def _matches(before, after):
-    """Match only unambiguous survivors. Never send or guess another artist's selection."""
-    lookup = {}
-    for i, key in enumerate(after):
-        lookup[key] = i if key not in lookup else None
-    result, seen = {}, set()
-    for i, key in enumerate(before):
-        target = lookup.get(key)
-        if target is None:
-            continue
-        if key in seen:
-            result.pop(target, None)
-        else:
-            result[target] = i
-            seen.add(key)
-    return {i: j for j, i in result.items()}
-
-
 def _mapping(old, new, same):
-    if same:
-        return {domain: {i: i for i in range(count)}
-                for domain, count in zip(mesh._DOMAINS, mesh._counts(old))}
-    vertices = _matches((tuple(v.co) for v in old.vertices), (tuple(v.co) for v in new.vertices))
-    edges = _matches((tuple(sorted(vertices.get(i, -1) for i in edge.vertices)) for edge in old.edges),
-                     (tuple(sorted(edge.vertices)) for edge in new.edges))
-    faces = _matches((tuple(sorted(vertices.get(i, -1) for i in p.vertices)) for p in old.polygons),
-                     (tuple(sorted(p.vertices)) for p in new.polygons))
-    corners = {}
-    for i, j in faces.items():
-        dest = {new.loops[k].vertex_index: k for k in new.polygons[j].loop_indices}
-        for k in old.polygons[i].loop_indices:
-            corners[k] = dest[vertices[old.loops[k].vertex_index]]
-    return {"POINT": vertices, "EDGE": edges, "FACE": faces, "CORNER": corners}
+    from . import editstructure
+    return editstructure._mapping(old, new, same)
 
 
 def _local_layers(source, target, mapping):
+    # A freshly constructed mesh can start fully selected. A completely
+    # deselected local mesh exports no selection layers to overwrite it.
+    for name in tuple(target.attributes.keys()):
+        if name.startswith(".select_"):
+            target.attributes.remove(target.attributes[name])
     for attr in source.attributes:
         if attr.data_type != "BOOLEAN":
             continue
@@ -296,10 +264,8 @@ def _local_layers(source, target, mapping):
         values = np.empty(len(attr.data), "?")
         attr.data.foreach_get("value", values)
         mapped = np.zeros(len(field.data), "?")
-        for i in np.flatnonzero(values):
-            j = mapping[attr.domain].get(int(i))
-            if j is not None:
-                mapped[j] = True
+        indices = mapping[attr.domain].indices[values]
+        mapped[indices[indices >= 0]] = True
         field.data.foreach_set("value", mapped)
     if source.uv_layers.active and source.uv_layers.active.name in target.uv_layers:
         target.uv_layers.active = target.uv_layers[source.uv_layers.active.name]

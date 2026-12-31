@@ -9,7 +9,7 @@ import bpy
 from mathutils import Matrix
 
 from . import animation, curves, editmesh, lattice, mesh, rig, sculpt, shaders, textures
-from . import editweights, live, nodegroups, physics, shared
+from . import compositor, editstructure, editweights, live, nodegroups, physics, shared
 from .modifiers import apply_modifiers, capture_modifiers
 
 if bpy.app.version < (4, 3, 0):
@@ -83,6 +83,11 @@ def shader_groups(tree, result):
         if group and group.type == "SHADER" and local(group) and group.name not in result:
             result[group.name] = group
             shader_groups(group, result)
+
+
+def _compositor_textures(graph):
+    return {"texture/" + v for k, v in graph.items()
+            if k.endswith("/image") and isinstance(v, str) and v}
 
 
 class Scene:
@@ -202,6 +207,13 @@ class Scene:
                             images[node.image.name] = node.image
 
         sample("scene/world", physics.capture_world, self.scene())
+        sample("compositor/Main", compositor.capture, self.scene())
+        if self.share_textures and "compositor/Main" in result:
+            if "compositor/Main" in self.warnings:
+                for key in _compositor_textures(result["compositor/Main"]):
+                    keep(key)
+            else:
+                images.update(compositor.images(self.scene()))
         for name, obj in objects.items():
             action("object", name, obj)
             if obj.type == "ARMATURE" and local(obj.data):
@@ -219,20 +231,20 @@ class Scene:
                 action("keys", name, obj.data.shape_keys)
                 key, detail = "skin/" + name, "multires/" + name
                 geometry = "mesh/" + obj.data.name
-                if (obj.use_dynamic_topology_sculpting or obj.data.is_editmode and
-                        (geometry in self.warnings or geometry not in result)):
+                structural = previous.get(geometry, {}).get("topology") != result.get(geometry, {}).get("topology")
+                if obj.use_dynamic_topology_sculpting or geometry in self.warnings or geometry not in result:
                     keep(key)
                     keep(detail)
                     continue
                 if obj.data.is_editmode:
                     if (obj.vertex_groups or key in previous or key in self.refresh
                             or any(m.type == "ARMATURE" for m in obj.modifiers)):
-                        if full or key not in previous or key in self.refresh or obj.data.name in self.dirty:
+                        if full or structural or key not in previous or key in self.refresh or obj.data.name in self.dirty:
                             sample(key, lambda ob: editweights.capture(ob, result[geometry]), obj)
                         else:
                             keep(key)
                 elif obj.vertex_groups or any(m.type == "ARMATURE" for m in obj.modifiers):
-                    if (full or key not in previous or key in self.refresh or
+                    if (full or structural or key not in previous or key in self.refresh or
                             obj.data.name in self.dirty or obj.mode == "WEIGHT_PAINT"):
                         sample(key, rig.capture_skin, obj)
                     else:
@@ -243,7 +255,7 @@ class Scene:
                     # In Edit Mode the user moves the cage. A sculpt brush
                     # cannot touch the grids until the mode changes. Reuse
                     # them between actual detail or modifier updates.
-                    refresh = (not old or detail in self.refresh or
+                    refresh = (structural or not old or detail in self.refresh or
                                old["name"] != multires.name or old["topology"][1] != multires.total_levels or
                                any(getattr(multires, k, None) != v for k, v in old["settings"].items()))
                     if (refresh or not obj.data.is_editmode and
@@ -252,6 +264,12 @@ class Scene:
                         sample(detail, lambda ob: sculpt.capture(ob, old), obj)
                     else:
                         keep(detail)
+                if structural and (key in self.warnings or detail in self.warnings):
+                    # An old set of grids/weights cannot index the new cage.
+                    self.warnings[geometry] = "Waiting for matching vertex groups and Multires detail"
+                    for topic in (geometry, key, detail):
+                        result.pop(topic, None)
+                        keep(topic)
         if now >= self.next_surface:
             self.next_surface = now + 0.6
         for mat in materials.values():
@@ -262,7 +280,7 @@ class Scene:
         for name, image in images.items():
             key = "texture/" + name
             if full or key not in previous or key in self.refresh or (image.is_dirty and now >= self.next_images):
-                sample(key, textures.capture, image)
+                sample(key, lambda im: textures.capture(im, previous.get(key)), image)
             else:
                 keep(key)
         if now >= self.next_images:
@@ -410,8 +428,7 @@ class Scene:
                 data = bpy.data.meshes.get(topic[5:])
                 if not local(data):
                     return False
-                if not data.is_editmode and (old.get("topology") != new.get("topology") or
-                                              old.get("shape_layout") != new.get("shape_layout")):
+                if old.get("topology") != new.get("topology") or old.get("shape_layout") != new.get("shape_layout"):
                     return False
                 targets[topic] = None
             elif topic.startswith("lattice/") and old.get("layout") == new.get("layout"):
@@ -446,9 +463,13 @@ class Scene:
                             and data.is_editmode and previous.get("slots/" + n, {}).get("names") ==
                             [m.name if m else "" for m in data.materials] for n in self.dirty)):
                 keys = set(topics) | {"mesh/" + n for n in self.dirty}
-                self.refresh.clear()
-                self.dirty.clear()
-                return self.motion(previous, keys)
+                sample = self.motion(previous, keys)
+                if not any(previous["mesh/" + name]["topology"] != sample["mesh/" + name]["topology"]
+                           for name in self.dirty):
+                    self.refresh.clear()
+                    self.dirty.clear()
+                    return sample
+                # A connectivity edit also needs the matching Multires grids.
         # Sample one fifth of untouched Object Mode meshes per timer audit.
         # An explicit snapshot still walks every mesh. Geometry notifications,
         # remote edits, mode changes and new objects always take priority.
@@ -641,7 +662,16 @@ class Scene:
             if data and not data.is_editmode and (not old or old.get("topology") != values.get("topology")
                          or old.get("shape_layout") != values.get("shape_layout")):
                 try:
-                    mesh.preflight(data, values, old, skins.get(name))
+                    owner = users[name][0] if len(users.get(name, [])) == 1 else None
+                    obj = objects.get(owner)
+                    if (old and old["topology"] != values["topology"] and obj and obj.data == data
+                            and (sculpt.modifier(obj) or data.shape_keys and data.shape_keys.animation_data)):
+                        from . import objectstructure
+                        detail = "multires/" + owner
+                        objectstructure.replace(obj, values, old, skins.get(name), state.get(detail))
+                        blocked.update((topic, "skin/" + owner, detail))
+                    else:
+                        mesh.preflight(data, values, old, skins.get(name))
                 except APPLY_ERRORS as exc:
                     self.failures[topic] = str(exc)
                     blocked.update((topic, "slots/" + name))
@@ -839,7 +869,10 @@ class Scene:
         phases = ("object", "texture", "group", "material", "parent", "slots", "mesh",
                   "lattice", "curve_slots", "curve", "font", "ink_slots", "pencil",
                   "light", "emitter", "camera", "world", "rig", "skin", "multires", "physics", "anim",
-                  "notes", "scene")
+                  "notes", "scene", "compositor")
+        if (self.share_textures and "compositor/Main" in self.failures and "compositor/Main" in state
+                and _compositor_textures(state["compositor/Main"]).intersection(touched)):
+            touched = set(touched) | {"compositor/Main"}
         by_type = {phase: [] for phase in phases}
         for topic in sorted(touched):
             kind, _, key = topic.partition("/")
@@ -863,6 +896,10 @@ class Scene:
                 if topic in blocked:
                     continue
                 try:
+                    if phase == "compositor":
+                        if key == "Main":
+                            compositor.apply(scene, values)
+                        continue
                     if phase == "physics":
                         if key in objects and objects[key].type == "MESH" and (values or previous.get(topic)):
                             # An incoming rigid body does not own pre-existing cloth, or vice versa.
@@ -907,7 +944,17 @@ class Scene:
                             shared.apply_notes(values, self.backup_notes)
                             self.backup_notes = False
                     elif phase == "mesh":
-                        self.apply_block(phase, block_name(key), values, previous.get(topic), skins.get(key))
+                        data = bpy.data.meshes.get(block_name(key))
+                        old = previous.get(topic)
+                        if (local(data) and data.is_editmode and old and
+                                values["topology"] != old["topology"] and editmesh.protected(data)):
+                            owner = self.edit_owners[key]
+                            skin, detail = "skin/" + owner, "multires/" + owner
+                            blocked.update((skin, detail))
+                            editstructure.apply(data, values, old, state.get(skin), previous.get(skin),
+                                                state.get(detail))
+                        else:
+                            self.apply_block(phase, key, values, old, skins.get(key))
                     elif phase == "camera":
                         camera = bpy.data.cameras[block_name(key)]
                         if local(camera):

@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Simultaneous native topology operations on a single sculpted, keyed, weighted mesh."""
+from pathlib import Path
+import sys
+import time
+
+import bmesh
+import bpy
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from peer_race import p, barrier, start, race
+from blend_together import editmesh, editweights, mesh, rig, sculpt, register, unregister
+
+
+def run():
+    model = bpy.context.object
+    data = model.data
+    mod = model.modifiers.new("Surface", "MULTIRES")
+    for _ in range(2):
+        assert bpy.ops.object.multires_subdivide(modifier=mod.name) == {"FINISHED"}
+    coords = sculpt._coords(model)
+    coords[11, 2] += 0.125
+    coords[35, 0] += 0.25
+    sculpt.reshape(model, mod, coords)
+    model.shape_key_add(name="Basis")
+    smile = model.shape_key_add(name="Smile", from_mix=False)
+    smile.data[1].co.x += 0.25
+    model.vertex_groups.new(name="Skin").add(list(range(8)), 0.25, "REPLACE")
+    room = start()
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_mode(type="FACE")
+    bpy.context.view_layer.update()
+    room.process([], time.monotonic())
+    assert not room.replica.waiting, room.replica.submitted
+    sign = 1 if p.host else -1
+
+    def select_end():
+        bpy.ops.mesh.select_all(action="DESELECT")
+        bm = bmesh.from_edit_mesh(data)
+        face = max(bm.faces, key=lambda f: sign * f.calc_center_median().z)
+        face.select_set(True)
+        bm.faces.active = face
+        bmesh.update_edit_mesh(data)
+
+    def extrude():
+        select_end()
+        assert bpy.ops.mesh.extrude_region_move(
+            TRANSFORM_OT_translate={"value": (0, 0, sign)}) == {"FINISHED"}
+        bm = bmesh.from_edit_mesh(data)
+        for vertex in bm.verts:
+            if vertex.co.z == 2 * sign:
+                vertex[bm.verts.layers.deform.active][0] = 0.75 if p.host else 0.5
+        bmesh.update_edit_mesh(data, destructive=False)
+
+    def remove():
+        select_end()
+        assert bpy.ops.mesh.delete(type="ONLY_FACE") == {"FINISHED"}
+
+    def check(faces):
+        assert model.mode == "EDIT" and model.active_shape_key_index == 0
+        bm = bmesh.from_edit_mesh(data)
+        assert len(bm.faces) == faces and len(bm.verts) == 16
+        for direction in (-1, 1):
+            end = [v for v in bm.verts if v.co.z == 2 * direction]
+            assert len(end) == 4
+            weight = 0.75 if direction > 0 else 0.5
+            assert all(v[bm.verts.layers.deform.active][0] == weight for v in end)
+        state = room.replica.server
+        assert editmesh.capture(data) == state["mesh/" + data.name]
+        assert editweights.capture(model) == state["skin/" + model.name]
+        detail = state["multires/" + model.name]
+        assert sculpt.capture(model, detail) == detail
+
+    race("extrude", extrude)
+    check(14)
+    race("delete", remove)
+    check(12)
+    barrier("live")
+    bpy.ops.object.mode_set(mode="OBJECT")
+    state = room.replica.server
+    assert mesh.capture(data) == state["mesh/" + data.name]
+    assert rig.capture_skin(model) == state["skin/" + model.name]
+    detail = state["multires/" + model.name]
+    assert sculpt.capture(model, detail) == detail
+    assert len(data.shape_keys.key_blocks["Smile"].data) == 16
+    surface = sculpt._coords(model)
+    np.save(p.folder / (p.role + ".npy"), surface)
+    barrier("surface")
+    assert np.allclose(surface, np.load(p.folder / (p.other + ".npy")), atol=2e-6)
+    # Only the editing artist re-enters Edit Mode. The Object Mode peer
+    # already owns displacement grids, so a plain topology rebuild is unsafe.
+    start_rev = room.replica.revision
+    if p.host:
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="DESELECT")
+        bm = bmesh.from_edit_mesh(data)
+        face = min(bm.faces, key=lambda f: (f.calc_center_median().x, abs(f.calc_center_median().z)))
+        face.select_set(True)
+        bm.faces.active = face
+        bmesh.update_edit_mesh(data)
+        assert bpy.ops.mesh.extrude_region_move(
+            TRANSFORM_OT_translate={"value": (-1, 0, 0)}) == {"FINISHED"}
+        bpy.context.view_layer.update()
+        room.process([], time.monotonic())
+    p.until("mixed modes", lambda: room.replica.revision >= start_rev + 1 and not room.replica.waiting)
+    assert model.mode == ("EDIT" if p.host else "OBJECT")
+    barrier("mixed")
+    if p.host:
+        bpy.ops.object.mode_set(mode="OBJECT")
+    state = room.replica.server
+    assert len(data.vertices) == 20
+    assert mesh.capture(data) == state["mesh/" + data.name]
+    assert rig.capture_skin(model) == state["skin/" + model.name]
+    detail = state["multires/" + model.name]
+    assert sculpt.capture(model, detail) == detail
+    barrier("ok")
+    print(p.role, "live concurrent extrusion and deletion with keys, weights and Multires passed")
+
+
+register()
+try:
+    run()
+finally:
+    unregister()

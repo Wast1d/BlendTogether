@@ -265,6 +265,15 @@ def _validate(scene, state):
     return fields
 
 
+def valid_merge(state):
+    """Two legal edits can together create a link or parenting cycle."""
+    try:
+        _validate(bpy.context.scene, state)
+        return True
+    except nodegroups._ERRORS:
+        return False
+
+
 def _build(tree, scene, layout, fields):
     sockets, types = layout
     if hasattr(tree, "allow_usage_in_scene_compositor_effect"):

@@ -427,10 +427,10 @@ def _build(mesh, counts, indices, positions):
     _indices(mesh, indices, "foreach_set")
 
 
-def _check_topology_change(mesh, owners):
+def _check_topology_change(mesh, owners, *, staged_grids=False):
     if any(ob.mode != "OBJECT" for ob in owners):
         raise ValueError("Return to Object Mode to receive topology changes")
-    if any(m.type == "MULTIRES" for ob in owners for m in ob.modifiers):
+    if not staged_grids and any(m.type == "MULTIRES" for ob in owners for m in ob.modifiers):
         raise ValueError("Cannot change topology underneath Multires grids")
     if mesh.has_custom_normals or len(mesh.skin_vertices):
         raise ValueError("Topology replacement would discard local mesh data")

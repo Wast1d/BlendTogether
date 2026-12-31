@@ -49,8 +49,8 @@ def preview(data, old, sample=0):
     return result
 
 
-def backup(name, fields, skin=None):
-    """Keep local base geometry without adding an object to the shared scene."""
+def backup(name, fields, skin=None, detail=None):
+    """Keep base geometry, deformation layers and embedded Multires grids."""
     source = bpy.data.meshes.get(name)
     data = bpy.data.meshes.new("BT Conflict - " + name)
     try:
@@ -58,12 +58,14 @@ def backup(name, fields, skin=None):
             for material in source.materials:
                 data.materials.append(material)
         # Blender creates shape keys and vertex groups through an object.
-        # This temporary owner never belongs to a scene or collection.
-        owner = bpy.data.objects.new(".BT-recovery", data) if fields.get("shape_layout") or skin else None
+        owner = bpy.data.objects.new(".BT-recovery", data) if fields.get("shape_layout") or skin or detail else None
         try:
             mesh.apply(data, fields)
             if skin and skin["layout"] == rig._identity(data):
                 rig._apply_weights(owner, list(rig._weights(owner, skin)), {})
+            if detail:
+                from . import gridstructure
+                gridstructure.stage(owner, detail)
         finally:
             if owner:
                 bpy.data.objects.remove(owner, do_unlink=False)

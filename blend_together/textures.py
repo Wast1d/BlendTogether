@@ -8,7 +8,6 @@ Call on Blender's main thread, after a texture paint stroke has completed.
 
 from base64 import b64decode, b64encode
 from collections import OrderedDict
-from hashlib import sha256
 import zlib
 
 import bpy
@@ -16,8 +15,8 @@ import numpy as np
 
 
 TILE = 128
-MAX_ENCODED = 32 * 1024**2
-_CACHE_BYTES = 40 * 1024**2
+MAX_ENCODED = 96 * 1024**2
+_CACHE_BYTES = 160 * 1024**2  # one uncompressible 4K RGBA frame, raw + encoded
 _cache = OrderedDict()
 _cache_size = 0
 _MARKER = "_blend_together_packed_pixels"
@@ -26,18 +25,28 @@ _MARKER = "_blend_together_packed_pixels"
 def _pack(raw):
     """Reuse unchanged compressed tiles. Only local pixels populate this cache."""
     global _cache_size
-    digest = sha256(raw).digest()
-    encoded = _cache.get(digest)
+    # The dictionary verifies byte equality, even for equal hash values.
+    # This avoids a full digest pass on each timer visit to a large image.
+    encoded = _cache.get(raw)
     if encoded is not None:
-        _cache.move_to_end(digest)
+        _cache.move_to_end(raw)
         return encoded
     encoded = b64encode(zlib.compress(raw, 1)).decode("ascii")
-    cost = len(encoded) + 200
+    cost = len(raw) + len(encoded) + 200
+    if cost > _CACHE_BYTES:
+        return encoded
     while _cache_size + cost > _CACHE_BYTES:
-        _cache_size -= len(_cache.popitem(last=False)[1]) + 200
-    _cache[digest] = encoded
+        source, value = _cache.popitem(last=False)
+        _cache_size -= len(source) + len(value) + 200
+    _cache[raw] = encoded
     _cache_size += cost
     return encoded
+
+
+def clear_cache():
+    global _cache_size
+    _cache.clear()
+    _cache_size = 0
 
 
 def _unpack(data, nbytes):
@@ -125,7 +134,7 @@ def capture(image, previous=None):
         state[key] = _pack(raw)
         total += len(state[key])
         if total > MAX_ENCODED:
-            raise ValueError("Texture exceeds 32 MiB encoded limit")
+            raise ValueError("Texture exceeds 96 MiB encoded limit")
     return previous if state == previous else state
 
 
@@ -150,7 +159,7 @@ def _decode(state, image=None, previous=None):
             raise ValueError("Missing or invalid texture tile")
         total += len(encoded)
         if total > MAX_ENCODED:
-            raise ValueError("Texture exceeds 32 MiB encoded limit")
+            raise ValueError("Texture exceeds 96 MiB encoded limit")
         if incremental and previous.get(key) == encoded:
             continue
         raw = _unpack(encoded, target.size * dtype.itemsize)

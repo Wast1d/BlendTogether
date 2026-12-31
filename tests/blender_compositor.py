@@ -8,7 +8,7 @@ import sys
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from blend_together import compositor, sync, textures  # noqa: E402
+from blend_together import compositor, mesh, sync, textures  # noqa: E402
 
 
 def wire(value):
@@ -107,6 +107,42 @@ def image_transfer(source, target, node):
     assert textures.capture(first(target).nodes[node.name].image) == changed
     assert compositor.capture(target) == graph
     node.image = received
+
+
+def integration():
+    from blend_together.scene import Scene
+    source = bpy.context.scene
+    adapter = Scene(source, share_textures=True)
+    tree, _ = create(source)
+    image = tree.nodes.new("CompositorNodeImage")
+    image.image = bpy.data.images.new("Delayed", width=4, height=4, alpha=True)
+    one, two = (tree.nodes.new("CompositorNodeExposure") for _ in range(2))
+    base = compositor.capture(source)
+    for start, end in ((one, two), (two, one)):
+        link = tree.links.new(start.outputs[0], end.inputs[0])
+        if start == one:
+            local = compositor.capture(source)
+        else:
+            remote = compositor.capture(source)
+        tree.links.remove(link)
+    conflicts = set()
+    assert sync.merge("compositor/Main", base, local, remote, conflicts, mesh) == remote
+    assert "compositor/Main" in conflicts
+
+    before = adapter.capture({}, full=True)
+    unsafe = tree.nodes.new("CompositorNodeOutputFile")
+    after = adapter.capture(before, full=True)
+    assert "compositor/Main" in adapter.warnings
+    assert after["texture/Delayed"] == before["texture/Delayed"]
+    tree.nodes.remove(unsafe)
+    image.image.name = "Original"
+    compositor.apply(source, None)
+    adapter.apply(before, {"compositor/Main"}, {})
+    assert "compositor/Main" in adapter.failures
+    adapter.apply(before, {"texture/Delayed"}, {})
+    assert not adapter.failures, adapter.failures
+    assert compositor.capture(source) == base
+    print("Compositor cycle prevention and delayed texture recovery passed")
 
 
 def run():
@@ -234,3 +270,5 @@ def run():
 
 if __name__ == "__main__":
     run()
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    integration()

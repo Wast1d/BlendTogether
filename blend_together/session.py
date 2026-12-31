@@ -129,10 +129,13 @@ class Session:
         self.backlog = 0
         self.link = None
         self.deferred = {}
+        self.failed_cages = {}
         self.host = Host(self.ip, port, token, tls) if host else None
 
     def close(self):
         self.adapter.edit_buffer.clear()
+        if self.adapter.share_textures:
+            scene.textures.clear_cache()
         if self.room_key and self.replica and self.replica.revision:
             _REJOIN[self.room_key] = (
                 self.adapter.ids.copy(), self.adapter.unlinked.copy(),
@@ -147,6 +150,47 @@ class Session:
         if self.host:
             self.host.close()
         self.token = ""
+
+    def cages(self, keys, current):
+        """Keep topology-dependent topics together across pauses and failures."""
+        if not any(k.startswith(("skin/", "multires/")) or k.startswith("mesh/") and (
+                (self.deferred.get(k) or self.observed.get(k, {})).get("topology") !=
+                current.get(k, {}).get("topology") or current.get(k, {}).get("topology") !=
+                self.replica.wanted.get(k, {}).get("topology")) for k in keys):
+            return {}
+        states = self.observed, current, self.replica.wanted
+        result = {}
+        for state in states:
+            for topic, fields in state.items():
+                if not topic.startswith("object/") or fields.get("kind") != "MESH":
+                    continue
+                mesh_key = "mesh/" + fields["data"]
+                owner = topic[7:]
+                related = {mesh_key, "skin/" + owner, "multires/" + owner}
+                if related.isdisjoint(keys):
+                    continue
+                before = self.deferred.get(mesh_key, self.observed.get(mesh_key))
+                if not before or all(s.get(mesh_key, {}).get("topology") == before.get("topology")
+                                     for s in (current, self.replica.wanted)):
+                    continue
+                result.setdefault(mesh_key, set()).update(
+                    k for k in related if k in self.deferred or any(k in s for s in states))
+        return result
+
+    def unblocked(self, keys, current, now, dragging):
+        groups = self.cages(keys, current)
+        for group in groups.values():
+            keys.update(group)
+        ready = {k for k in keys if not dragging and not self.busy(k, current)}
+        for key, group in groups.items():
+            mode, until = self.failed_cages.get(key, (None, 0))
+            if not group <= ready or (mode == bpy.context.mode and now < until):
+                ready.difference_update(group)
+            else:
+                self.failed_cages.pop(key, None)
+        for k in keys - ready:
+            self.deferred.setdefault(k, self.observed.get(k))
+        return ready
 
     def process(self, messages, now, *, force=True, dragging=False):
         # Acknowledgements should neither force a full sample nor postpone
@@ -229,11 +273,17 @@ class Session:
                             else:
                                 self.observed[target] = current[target]
                 self.last_frame = frame
-            for key, base in list(self.deferred.items()):
-                if dragging or self.busy(key):
-                    continue
-                del self.deferred[key]
-                final = self.replica.reconcile(key, base, current.get(key), self.replica.wanted.get(key))
+            ready = self.unblocked(set(self.deferred), current, now, dragging)
+            grouped = {}
+            if ready:
+                base_state = {**self.observed, **self.deferred}
+                base_state = {k: v for k, v in base_state.items() if v is not None}
+                grouped = self.replica.structures(base_state, current, self.replica.wanted, ready, ready)
+                ready.update(grouped)
+            for key in ready:
+                base = self.deferred.pop(key, None)
+                final = (grouped[key] if key in grouped else
+                         self.replica.reconcile(key, base, current.get(key), self.replica.wanted.get(key)))
                 if final is None:
                     self.replica.wanted.pop(key, None)
                 else:
@@ -292,34 +342,48 @@ class Session:
                 touched.update(self.replica.receive(msg))
         if not self.replica:
             return
-        for key in list(touched):
-            if dragging or self.busy(key):
-                self.deferred.setdefault(key, self.observed.get(key))
-                touched.remove(key)
+        touched = self.unblocked(touched, self.observed, now, dragging) - self.deferred.keys()
         # Save at most one local base mesh per affected topic in this
         # session. A recovery data-block stays out of all scene collections.
-        recover = {k: self.replica.recovery.pop(k) for k in touched & self.replica.recovery.keys()}
-        for key in recover:
-            if key.startswith("skin/"):
-                name = self.observed.get("object/" + key[5:], {}).get("data")
-                if not name or "mesh/" + name not in self.observed:
+        recovery = self.replica.recovery
+        for key in touched & recovery.keys():
+            if key.startswith(("skin/", "multires/")):
+                owner = key.partition("/")[2]
+                name = self.observed.get("object/" + owner, {}).get("data")
+                if not name:
                     continue
-                topic, weights = "mesh/" + name, recover[key]
+                topic = "mesh/" + name
             else:
                 topic = key
-                owner = self.adapter.edit_owners.get(key[5:])
-                skin = "skin/" + owner if owner else ""
-                weights = recover.get(skin, self.observed.get(skin))
+                owner = next((k[7:] for k, v in self.observed.items() if k.startswith("object/")
+                              and v.get("kind") == "MESH" and v.get("data") == topic[5:]), "")
+            skin, detail = "skin/" + owner, "multires/" + owner
             if topic not in self.adapter.recoveries:
                 try:
-                    fields = recover.get(topic, self.observed.get(topic))
-                    self.adapter.recoveries[topic] = scene.live.backup(topic[5:], fields, weights)
+                    fields = recovery.get(topic, self.observed.get(topic))
+                    weights = recovery.get(skin, self.observed.get(skin))
+                    grids = recovery.get(detail, self.observed.get(detail))
+                    self.adapter.recoveries[topic] = scene.live.backup(topic[5:], fields, weights, grids)
+                    self.adapter.failures.pop("recovery/" + topic, None)
                 except scene.APPLY_ERRORS as exc:
                     self.adapter.failures["recovery/" + topic] = str(exc)
+                    self.failed_cages[topic] = (bpy.context.mode, now + 3)
+                    for k in {topic, skin, detail} & touched:
+                        self.deferred.setdefault(k, self.observed.get(k))
+                        touched.remove(k)
+                    continue
+            for k in (topic, skin, detail):
+                recovery.pop(k, None)
         if touched and self.adapter.apply_motion(self.replica.wanted, touched, self.observed):
             self.observed = self.adapter.readback(self.replica.wanted, touched, self.observed)
         elif touched:
             self.adapter.apply(self.replica.wanted, touched, self.observed)
+            if self.adapter.failures:
+                for key, group in self.cages(touched, self.observed).items():
+                    if not group.isdisjoint(self.adapter.failures):
+                        self.failed_cages[key] = (bpy.context.mode, now + 3)
+                        for topic in group:
+                            self.deferred.setdefault(topic, self.observed.get(topic))
             self.adapter.refresh.update(touched)
             for key in touched:
                 if key.startswith(("mesh/", "slots/")):
@@ -353,12 +417,18 @@ class Session:
 
     def publish(self):
         if not self.link.pending:
-            patch = self.replica.outgoing()
+            held = self.replica.pending.intersection(self.deferred)
+            self.replica.pending.difference_update(held)
+            try:
+                patch = self.replica.outgoing()
+            finally:
+                self.replica.pending.update(held)
             if patch:
                 self.link.send(patch)
                 self.flush()
 
-    def busy(self, key):
+    def busy(self, key, current=None):
+        previous = current if current is not None else self.observed
         kind, _, name = key.partition("/")
         if kind in {"pencil", "ink_slots"}:
             return scene.pencil_busy(name)
@@ -373,7 +443,15 @@ class Session:
                 if ("slots/" + name in self.replica.wanted and
                         self.replica.wanted["slots/" + name] != self.observed.get("slots/" + name)):
                     return True
-                return not scene.editmesh.can_apply(data, self.replica.wanted[key], self.observed.get(key))
+                old, new = previous.get(key), self.replica.wanted[key]
+                if old and old["topology"] != new["topology"] and scene.editmesh.protected(data):
+                    owner = self.adapter.edit_owners.get(name)
+                    if not owner:
+                        return True
+                    skin, detail = "skin/" + owner, "multires/" + owner
+                    return not scene.editstructure.can_apply(data, new, old, self.replica.wanted.get(skin),
+                                                             previous.get(skin), self.replica.wanted.get(detail))
+                return not scene.editmesh.can_apply(data, new, old)
             if data and (any(
                     o.data == data and (o.use_dynamic_topology_sculpting or
                     (o.mode != "OBJECT" and any(m.type == "MULTIRES" for m in o.modifiers)))
@@ -387,10 +465,11 @@ class Session:
                 obj = self.adapter.lookup("object/" + name, self.observed)
                 if obj and obj.type == "MESH" and obj.data.is_editmode:
                     base = "mesh/" + obj.data.name
-                    prior, wanted = self.observed.get(base), self.replica.wanted.get(base)
-                    if (not prior or not wanted or base in self.adapter.warnings
-                            or prior["topology"] != wanted["topology"]):
+                    prior, wanted = previous.get(base), self.replica.wanted.get(base)
+                    if not prior or not wanted or base in self.adapter.warnings:
                         return True
+                    if prior["topology"] != wanted["topology"]:
+                        return self.busy(base, previous)
                     state = self.replica.wanted.get(key)
                     if kind == "skin":
                         return not scene.editweights.can_apply(obj, state, self.observed.get(key), prior)
@@ -479,7 +558,7 @@ class Session:
         if not bpy.app.online_access:
             raise RuntimeError("Online access disabled")
         self.adapter.scene()
-        if self.awaiting_seed and now - self.started > 35:
+        if self.awaiting_seed and now - max(self.started, self.link.last_read if self.link else 0) > 305:
             raise TimeoutError("The first artist did not send the scene. Rejoin to retry.")
         if not self.replica and now - (self.link.last_read if self.link else self.started) > 35:
             stage = "starting the relay" if not self.link else "waiting for room data"
@@ -509,7 +588,7 @@ class Session:
             return self.interrupted(now, exc)
         if self.inbox or any(m["type"] in ("welcome", "retry", "patch", "ack") for m in messages):
             self.backlog += self.link.decoded_bytes
-            if self.backlog > 128 * 1024**2:
+            if self.backlog > 2 * (wire.LIMIT + wire.HEADER.size):
                 raise ConnectionError("Too many pending changes. Rejoin to refresh.")
         for msg in messages:
             kind = msg["type"]
