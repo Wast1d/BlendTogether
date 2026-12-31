@@ -81,6 +81,10 @@ def _remember(key, values):
         return
     while _columns_bytes + size > _COLUMNS_BYTES:
         _columns_bytes -= _columns.popitem(last=False)[1][1]
+    # The caller may still own the array behind a flattened view. A later
+    # sculpt move must not mutate bytes stored under an earlier wire key.
+    if not values.flags.owndata:
+        values = values.copy()
     values.flags.writeable = False
     _columns[key] = (values, size)
     _columns_bytes += size
@@ -111,6 +115,8 @@ def _column(values, previous):
 
 def column_bytes(packed, size):
     """Reuse a local, immutable column when preparing sparse attribute updates."""
+    if type(packed) is not str:
+        raise ValueError("Invalid mesh column")
     entry = _columns.get(packed)
     if entry and entry[0].nbytes == size:
         _columns.move_to_end(packed)
@@ -377,7 +383,7 @@ def capture(mesh, previous=None, owner_index=None):
 
 
 def _read_indices(topology, counts):
-    raw = _unpack(topology.get("data"), _topology_bytes(counts))
+    raw = column_bytes(topology.get("data"), _topology_bytes(counts))
     data = np.frombuffer(raw, "<i4")
     vertices, edges, faces, loops = counts
     if len(data) and data.min() < 0:
@@ -395,6 +401,18 @@ def _read_indices(topology, counts):
 
 def _read_positions(mesh, counts, state, previous):
     n = counts[0]
+    # Complete reads are frequent during topology reconciliation. Match
+    # every encoded block against the exact tuple produced locally. Sparse
+    # reads still start from the recipient's live coordinates.
+    if previous is None and CHUNK < n <= _COLUMNS_BYTES // 12:
+        packed = tuple(state.get(f"p:{i}") for i in range((n + CHUNK - 1) // CHUNK))
+        if all(type(block) is str for block in packed):
+            entry = _columns.get(packed)
+            if entry and entry[0].dtype == "<f4" and entry[0].shape == (3 * n,):
+                if not np.isfinite(entry[0]).all():
+                    raise ValueError("Non-finite mesh positions")
+                _columns.move_to_end(packed)
+                return entry[0].copy()
     result = None
     for start in range(0, n, CHUNK):
         key = f"p:{start // CHUNK}"
@@ -414,7 +432,7 @@ def _read_positions(mesh, counts, state, previous):
 
 
 def _decode_attribute(name, packed, dtype, count, nbytes):
-    values = np.frombuffer(_unpack(packed, nbytes), dtype)
+    values = np.frombuffer(column_bytes(packed, nbytes), dtype)
     if not np.isfinite(values).all():
         raise ValueError("Non-finite mesh attribute")
     if dtype == "?" and count and values.view("u1").max() > 1:

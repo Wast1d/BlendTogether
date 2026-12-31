@@ -75,7 +75,7 @@ def _metadata(versions):
 def _identity(geometry):
     topology = geometry["topology"]
     counts = topology["counts"]
-    return [counts, sha256(mesh._unpack(topology["data"], mesh._topology_bytes(counts))).hexdigest()]
+    return [counts, sha256(mesh.column_bytes(topology["data"], mesh._topology_bytes(counts))).hexdigest()]
 
 
 def _skin(skins, meshes, plan, result):

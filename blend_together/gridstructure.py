@@ -50,8 +50,9 @@ def _labels(bm, vertices, faces):
 class _Grid:
     """Track only integer addresses. Fetch Blender's loop wrappers on demand."""
 
-    def __init__(self, obj, bm, identities, table):
+    def __init__(self, obj, bm, identities, table, *, seed=None):
         self.obj = obj
+        self.seed = seed
         self.bm = bm
         if table is None:
             table = _labels(bm, *identities)
@@ -104,7 +105,36 @@ class _Grid:
                 if mask[k]:
                     loop.copy_from(corners[self.loops[k]])
 
+    def inherit(self, base, touched, detail):
+        # A topology edit often leaves most of the sculpt untouched.
+        # Reuse the native grids outside the patch. Give affected corners
+        # a blank displacement copied from Blender's template.
+        changed = touched[self.loops]
+        missing = np.logical_or.reduceat(changed, self.starts[:-1])
+        if missing.any():
+            blank = bmesh.new(use_operators=False)
+            try:
+                blank.from_mesh(self.seed)
+                corner = next(iter(next(iter(blank.faces)).loops))
+                for i in np.flatnonzero(missing).tolist():
+                    for loop in self.bm.faces[i].loops:
+                        loop.copy_from(corner)
+            finally:
+                blank.free()
+        self.transfer(base, ~changed)
+        self.write()
+        # Verify the full donor in its own frame before accepting this
+        # prediction. Otherwise Blender reshapes it from the real payload.
+        if not sculpt._apply(self.obj, detail, verify=True):
+            return True
+        self.bm.clear()
+        self.bm.from_mesh(self.obj.data)
+        self.bm.faces.ensure_lookup_table()
+        return False
+
     def verify_untouched(self, base, touched, detail):
+        if self.seed and self.inherit(base, touched, detail):
+            return
         # A concurrent sculpt on a retained *or removed* region cannot be
         # silently overwritten. Put the old grids back at unaffected corners
         # and compare the entire donor surface in its own topology.
@@ -178,7 +208,7 @@ def _modifier(obj, detail, *, subdivide=False):
 
 
 @contextmanager
-def _grid(geometry, detail, identities, seed, table, *, blank=False):
+def _grid(geometry, detail, identities, seed, table, *, blank=False, donor=False):
     # BMLoop.copy_from copies every loop layer. Keep these private BMeshes
     # identical in layout, with only native MDisps on the corner domain.
     level = detail["topology"][1]
@@ -198,9 +228,9 @@ def _grid(geometry, detail, identities, seed, table, *, blank=False):
             sculpt._check(obj, level)
             layout = bmesh.new(use_operators=False)
             try:
-                _fill(layout, seed, obj.data, blank)
-                if blank:
-                    yield _Grid(obj, layout, identities, table)
+                _fill(layout, seed, obj.data, blank or donor)
+                if blank or donor:
+                    yield _Grid(obj, layout, identities, table, seed=seed if donor else None)
                     return
             finally:
                 layout.free()
@@ -314,8 +344,8 @@ def merge(final_mesh, local_mesh, remote_mesh, local_detail, remote_detail,
         a, b, c, d = face_maps if face_maps is not None else (None,) * 4
         with (_seed(base_detail, (base_mesh, local_mesh, remote_mesh, final_mesh)) as seed,
               _grid(base_mesh, base_detail, identities, seed, a) as base,
-              _grid(local_mesh, local_detail, identities, seed, b) as local,
-              _grid(remote_mesh, remote_detail, identities, seed, c) as remote,
+              _grid(local_mesh, local_detail, identities, seed, b, donor=True) as local,
+              _grid(remote_mesh, remote_detail, identities, seed, c, donor=True) as remote,
               _grid(final_mesh, base_detail, identities, seed, d, blank=True) as final):
             result = _combine(final, base, (local, remote), (local_detail, remote_detail), faces)
             return result if result["topology"][0] == sculpt._signature(topology) else None

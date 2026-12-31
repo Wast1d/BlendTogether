@@ -96,7 +96,7 @@ def _identity(data):
 
 def _signature(topology):
     # Derive from uncompressed connectivity so zlib revisions can differ.
-    indices = mesh._unpack(topology["data"], mesh._topology_bytes(topology["counts"]))
+    indices = mesh.column_bytes(topology["data"], mesh._topology_bytes(topology["counts"]))
     return [topology["counts"], hashlib.sha256(indices).hexdigest()]
 
 

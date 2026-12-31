@@ -72,6 +72,29 @@ def timing(fn):
     return round(median(elapsed[1:]), 3)
 
 
+def immutable_columns():
+    count = mesh.CHUNK + 3
+    source = np.arange(3 * count, dtype="<f4").reshape(count, 3).copy()
+    expected = source.ravel().copy()
+    state = {}
+    mesh._position_blocks(state, source.ravel(), {})
+    source[2] *= -1
+    with patch.object(mesh, "_unpack", wraps=mesh._unpack) as decode:
+        result = mesh._read_positions(None, [count], state, None)
+        assert np.array_equal(result, expected)
+        result[4] = -1
+        assert np.array_equal(mesh._read_positions(None, [count], state, None), expected)
+        assert not decode.called
+    # Malformed tails, tuple keys substituted for strings and edits to a
+    # cached topology's dimensions must still hit all normal validation.
+    rejected(mesh._read_positions, None, [count + 1], state, None)
+    rejected(mesh._read_positions, None, [count], state | {"p:1": "bad"}, None)
+    rejected(mesh.column_bytes, tuple(state.values()), expected.nbytes)
+    state["p:1"] = mesh._pack(np.full(9, np.nan, "<f4"))
+    rejected(mesh._read_positions, None, [count], state, None)
+    print("Immutable mesh columns and exact block identity passed")
+
+
 def dense():
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=200, y_subdivisions=200)
     data = bpy.context.object.data
@@ -102,9 +125,16 @@ def dense():
         mesh.apply(data, textured, textured)
         assert decode.call_count == 0
         mesh.apply(data, edited, textured)
-        assert decode.call_count == 1
+        assert decode.call_count == 0  # exact UV column already available
+        counts = base["topology"]["counts"]
+        indices = mesh._read_indices(base["topology"], counts)
+        assert len(indices) * 4 == mesh._topology_bytes(counts)
+        assert len(mesh._read_positions(None, counts, base, None)) == 3 * counts[0]
+        assert decode.call_count == 0
+        # The same cached index buffer is invalid with a smaller vertex count.
+        rejected(mesh._read_indices, base["topology"], [1, *counts[1:]])
         mesh.apply(data, base, edited)
-        assert decode.call_count == 2
+        assert decode.call_count == 1
     assert mesh.capture(data) == base
     print("Dense mesh", len(data.vertices), "vertices", len(data.loops), "corners",
           "median ms without prior snapshot", timing(lambda: mesh.capture(data)),
@@ -119,5 +149,6 @@ def dense():
 
 assert bpy.app.background and not bpy.data.filepath
 merge_layers()
+immutable_columns()
 dense()
 print("Mesh buffers, stale snapshot rejection and simultaneous attribute edits passed")

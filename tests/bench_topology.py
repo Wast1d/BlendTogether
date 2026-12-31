@@ -142,9 +142,32 @@ def run(cuts, detail):
     _, left = branch(obj, base, -1)
     bpy.ops.object.mode_set(mode="OBJECT")
     recipient, right = branch(obj, base, 1)
-    started = time.perf_counter()
-    result = topobundle.merge(KEY, (base, left, right))
-    duration = time.perf_counter() - started
+    from statistics import median
+    from unittest.mock import patch
+    samples = []
+    baseline = None
+    for _ in range(6 if "--repeat" in args else 1):
+        # Count native high-surface reprojections without retaining the
+        # input buffers or any temporary Blender objects in a mock.
+        reshapes = 0
+        native = sculpt._reshape_checked
+
+        def counted(*args):
+            nonlocal reshapes
+            reshapes += 1
+            return native(*args)
+
+        with patch.object(sculpt, "_reshape_checked", counted):
+            started = time.perf_counter()
+            result = topobundle.merge(KEY, (base, left, right))
+            samples.append(time.perf_counter() - started)
+        assert result is not None
+        if baseline is not None:
+            assert result == baseline
+        baseline = result
+    duration = median(samples[1:] or samples)
+    print("Native reshapes per last merge", reshapes, "times ms",
+          [round(t * 1000, 1) for t in samples])
     print("Dense merge", root.name, count, "vertices, Multires", detail, "ms", round(duration * 1000, 1),
           "merged", result is not None, flush=True)
     assert result is not None

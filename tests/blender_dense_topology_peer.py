@@ -44,6 +44,14 @@ def run():
     sign = 1 if p.host else -1
 
     def extrude():
+        key = data.shape_keys.key_blocks["Smile"]
+        if p.host:
+            key.slider_min = -0.5
+            key.value = 0.25
+            obj.vertex_groups["Skin"].lock_weight = True
+        else:
+            key.slider_max = 1.5
+            key.vertex_group = "Skin"
         bm = bmesh.from_edit_mesh(data)
         bm.faces.ensure_lookup_table()
         face = bm.faces[-1 if p.host else 0]
@@ -69,6 +77,10 @@ def run():
     print(p.role, n, "vertices, Multires", multires, "seconds", round(time.perf_counter() - t, 3), flush=True)
     state = room.replica.server
     assert obj.mode == "EDIT" and len(bmesh.from_edit_mesh(data).verts) == n + 8
+    key = data.shape_keys.key_blocks["Smile"]
+    assert key.slider_min == -0.5 and key.value == 0.25 and key.slider_max == 1.5
+    assert key.vertex_group == "Skin" and obj.vertex_groups["Skin"].lock_weight
+    print(p.role, "Dense control changes preserved", flush=True)
     assert editmesh.capture(data) == state[topic]
     assert editweights.capture(obj, state[topic]) == state[skin]
     if multires:

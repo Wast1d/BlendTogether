@@ -246,6 +246,47 @@ def levels_only(obj, mod):
     print("Display-only Multires changes skipped staging and malformed grids were rejected")
 
 
+def inherited():
+    """Disjoint extrusions around a localized sculpt need just the base reshape."""
+    from unittest.mock import patch
+
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=16, y_subdivisions=16, size=1)
+    original = bpy.context.object
+    mod = original.modifiers.new("Relief", "MULTIRES")
+    assert bpy.ops.object.multires_subdivide(modifier=mod.name) == {"FINISHED"}
+    high = sculpt._coords(original)
+    high[np.argmin(np.sum(high ** 2, axis=1)), 2] += 0.125
+    sculpt.reshape(original, mod, high)
+    initial = sculpt.capture(original)
+    base = mesh.capture(original.data)
+    obj, left, local, a = branch(original, initial, (1,), False, diagonal=True)
+    _, right, remote, b = branch(original, initial, (-1,), False, diagonal=True)
+    _, final, reference, rings = branch(original, initial, (1, -1), False, diagonal=True)
+    faces = [(0, a[f]) if f in a else (1, b[f]) for f in rings]
+    maps = face_maps(ring_map(original.data), a, b, rings)
+
+    def combine(donor):
+        return gridstructure.merge(final, left, right, donor, remote, faces, base, initial,
+                                   face_maps=maps)
+
+    with patch.object(sculpt, "_reshape_checked", wraps=sculpt._reshape_checked) as reshape:
+        compare(combine(local), reference)
+        assert reshape.call_count == 1, reshape.call_count
+    # Change displacement on the new face. A zero-grid shortcut would
+    # silently discard this stroke, so require fallback and check its height.
+    changed = sculpt._coords(obj)
+    changed[np.argmax(changed[:, 2]), 2] += 0.125
+    sculpt.reshape(obj, sculpt.modifier(obj), changed)
+    stroke = sculpt.capture(obj, local)
+    with patch.object(sculpt, "_reshape_checked", wraps=sculpt._reshape_checked) as reshape:
+        result = combine(stroke)
+        assert reshape.call_count >= 2
+    assert np.isclose(points(result)[:, 2].max(), changed[:, 2].max(), atol=2e-6)
+    assert combine(local | {"p:0": "damaged"}) is None
+    assert not any(o.name.startswith(".BlendTogether") for o in bpy.data.objects)
+    print("Inherited Multires corners, native fallback and damaged donor rejection passed")
+
+
 def run():
     assert bpy.app.background and not bpy.data.filepath
     original = bpy.context.object
@@ -319,3 +360,4 @@ if "--dense" in sys.argv:
     dense()
 else:
     run()
+    inherited()
