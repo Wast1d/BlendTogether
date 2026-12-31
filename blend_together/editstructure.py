@@ -276,6 +276,22 @@ def _options(mod):
     return {k: getattr(mod, k) for k in ("name",) + sculpt.OPTIONS + sculpt.LEVELS if hasattr(mod, k)}
 
 
+def _controls(obj, geometry, weights, settings, metadata):
+    """Update object-owned controls only after staging the new mesh data."""
+    if metadata:
+        shapes.apply((obj, {}, None), geometry)
+    for group in obj.vertex_groups:
+        lock = weights["group/" + group.name][0]
+        if group.lock_weight != lock:
+            group.lock_weight = lock
+    if settings:
+        mod = sculpt.modifier(obj)
+        for key, value in settings.items():
+            if getattr(mod, key) != value:
+                setattr(mod, key, value)
+    obj.update_tag()
+
+
 def _commit(obj, bm, source, target, mapping, state, previous, skin, old_skin):
     domains = {bmesh.types.BMVert: "POINT", bmesh.types.BMEdge: "EDGE", bmesh.types.BMFace: "FACE"}
     for seq in (bm.verts, bm.edges, bm.faces):
@@ -305,16 +321,7 @@ def _commit(obj, bm, source, target, mapping, state, previous, skin, old_skin):
                 bm.select_history.add(sequences[domain][j])
         bm.normal_update()
         bmesh.update_edit_mesh(obj.data, loop_triangles=True, destructive=True)
-        if metadata:
-            shapes.apply((obj, {}, None), geometry)
-        for group in obj.vertex_groups:
-            lock = weights["group/" + group.name][0]
-            if group.lock_weight != lock:
-                group.lock_weight = lock
-        for key, value in settings.items():
-            if getattr(mod, key) != value:
-                setattr(mod, key, value)
-        obj.update_tag()
+        _controls(obj, geometry, weights, settings, metadata)
 
     try:
         load(target.data, state, skin, new_options, True)

@@ -31,6 +31,47 @@ def _keys(state):
     return result
 
 
+def _pick(base, left, right):
+    if left == base or left == right:
+        return right
+    if right == base:
+        return left
+    raise ValueError("Conflicting topology metadata")
+
+
+def _metadata(versions):
+    """Merge controls on stable relative keys, never their layout or dependencies."""
+    base, left, right = versions
+    names = base["shape_layout"]
+    if any(v["shape_layout"] != names or v.keys() != base.keys() for v in versions):
+        raise ValueError("Shape key layout changed")
+    expected = 2 + 2 * len(names) if names else 1
+    if len(base) != expected:
+        raise ValueError("Unexpected shape key metadata")
+    if not names:
+        return base
+    for v in versions:
+        shapes._settings(v["shape_settings"])
+        if v["shape_settings"] != base["shape_settings"]:
+            raise ValueError("Shape key evaluation changed")
+    if not base["shape_settings"]["relative"] and (base != left or base != right):
+        raise ValueError("Cannot rebase absolute shape key controls")
+    result = base.copy()
+    for i in range(len(names)):
+        props, value = f"shape:{i}", f"shape_value:{i}"
+        for v in versions:
+            shapes._validate(v[props], v[value], len(names))
+            if v[props]["relative"] != base[props]["relative"]:
+                raise ValueError("Shape key dependency changed")
+        result[props] = {k: _pick(base[props][k], left[props][k], right[props][k])
+                         for k in base[props]}
+        result[value] = _pick(base[value], left[value], right[value])
+        # A tighter range on the opposite branch can make a valid slider
+        # value invalid. Reject the bundle before Blender clamps the value.
+        shapes._validate(result[props], result[value], len(names))
+    return result
+
+
 def _identity(geometry):
     topology = geometry["topology"]
     counts = topology["counts"]
@@ -50,9 +91,8 @@ def _skin(skins, meshes, plan, result):
     streams = [rig._weight_blocks(s, len(surface.rows["POINT"])) for s, surface in zip(skins, plan.states)]
     dtype = np.dtype([("vertex", "<u4"), ("weight", "<f4")])
     for blocks in zip(*streams, strict=True):
-        name, lock, _ = blocks[0]
-        if any(locked != lock for _, locked, _ in blocks):
-            raise ValueError("Group lock changed")
+        name = blocks[0][0]
+        lock = _pick(*(block[1] for block in blocks))
         # Work only on this group's members. A dense points x groups array
         # can exceed memory even for a sparse, small character rig.
         pairs = [np.frombuffer(raw, dtype) for _, _, raw in blocks]
@@ -93,16 +133,15 @@ def merge(key, bundles):
             layouts.append(topo._layout(dict(plain, shape_layout=[])))
             metadata.append({k: v for k, v in state.items() if k.startswith("shape")})
             keys.append(_keys(state))
-        if not metadata[0] == metadata[1] == metadata[2]:
-            return None
+        controls = _metadata(metadata)
         layout = topo.common_layout(layouts)
         plan = topo.Plan(meshes, layout, keys)
         count = plan.topology["counts"][0]
-        shapes._layout(metadata[0]["shape_layout"], count)
+        shapes._layout(controls["shape_layout"], count)
         if count * len(keys[0]) * 12 > topo._LAYER_LIMIT:
             return None
         geometry = plan.encode()
-        geometry.update(metadata[0])
+        geometry.update(controls)
         result = {key: geometry}
         for topic in bundles[0].keys() - {key}:
             values = [b[topic] for b in bundles]

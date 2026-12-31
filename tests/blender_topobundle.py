@@ -71,6 +71,48 @@ def rebase(base, ours, theirs, expected):
     assert receiver.outgoing()
 
 
+def control_races(base, left, right, combined):
+    """Retry both submission orders, including opposing edits of the same key."""
+    def changed(bundle, value=None, lock=None, **controls):
+        state = bundle[KEY]
+        geometry = state | {"shape:1": state["shape:1"] | controls}
+        if value is not None:
+            geometry["shape_value:1"] = value
+        skin = bundle[SKIN]
+        if lock is not None:
+            skin = skin | {"group/Skin": [lock, *skin["group/Skin"][1:]]}
+        return {KEY: geometry, SKIN: skin}
+
+    ours = changed(left, value=0.5, slider_min=-0.25, lock=True)
+    theirs = changed(right, group="Skin", slider_max=1.5, mute=True)
+    expected = changed(combined, value=0.5, slider_min=-0.25, lock=True,
+                       group="Skin", slider_max=1.5, mute=True)
+    for a, b in ((ours, theirs), (theirs, ours)):
+        assert topobundle.merge(KEY, (base, a, b)) == expected
+        rebase(base, a, b, expected)
+    # A peer may change only a group lock or only key settings without
+    # changing any positions. Those updates must also survive a rebase.
+    for controls in ({"lock": True}, {"locked": True, "value": 0.375}):
+        static, moved = changed(base, **controls), changed(left, **controls)
+        rebase(base, left, static, moved)
+        rebase(base, static, left, moved)
+    for bad in (changed(right, value=0.25), changed(right, slider_min=-0.5),
+                changed(right, slider_max=0.375), changed(right, relative=1),
+                changed(right, mute=1), changed(right, value=float("nan")),
+                changed(right, lock=1)):
+        assert topobundle.merge(KEY, (base, ours, bad)) is None
+        assert topobundle.merge(KEY, (base, bad, ours)) is None
+    # Both ranges and values are valid separately. Reject the impossible
+    # combined range and retain the whole rejected mesh/skin for recovery.
+    narrow = changed(right, slider_max=0.375)
+    replica = sync.Replica(dict(client="a", revision=1, state={**base, **OWNER}), mesh)
+    replica.observe(base, ours)
+    replica.resume(dict(client="b", revision=2, state={**narrow, **OWNER}))
+    assert KEY in replica.conflicts and replica.wanted == {**narrow, **OWNER}
+    assert replica.recovery == ours
+    assert not left[SKIN]["group/Skin"][0] and not right[KEY]["shape:1"]["mute"]
+
+
 def run():
     assert bpy.app.background
     for active in (0, 1):
@@ -83,6 +125,7 @@ def run():
         assert combined[KEY]["topology"]["counts"] == [16, 28, 14, 56]
         rebase(base, left, right, combined)
         rebase(base, right, left, combined)
+        control_races(base, left, right, combined)
         # Both sides edit the same end. No partial key/skin assignment.
         _, overlap = branch(1, active, 2)
         assert topobundle.merge(KEY, (base, overlap, right)) is None
@@ -94,6 +137,7 @@ def run():
         stale = {**left, SKIN: base[SKIN]}
         assert topobundle.merge(KEY, (base, stale, right)) is None
 
+    print("Non-Basis control races, invalid ranges, retry and recovery passed")
     base, left = branch(1)
     rename_race(base, left)
     _, painted = branch(0)
@@ -195,6 +239,79 @@ def animated_owner():
     objectstructure.replace(target, result[KEY], base[KEY], result[SKIN], None)
     assert keys == target.data.shape_keys and keys.animation_data.action == action
     assert mesh.capture(target.data) == result[KEY] and rig.capture_skin(target) == result[SKIN]
+
+
+def object_controls():
+    """Recover a sculpted, animated Object Mode recipient after a late failure."""
+    from blend_together import animation, editstructure, objectstructure, sculpt
+
+    def surface(obj, shift):
+        mod = obj.modifiers.new("Surface", "MULTIRES")
+        for _ in range(2):
+            assert bpy.ops.object.multires_subdivide(modifier=mod.name) == {"FINISHED"}
+        coords = sculpt._coords(obj)
+        coords[11, 0] += shift
+        sculpt.reshape(obj, mod, coords)
+        return mod
+
+    branch(1)
+    donor = bpy.context.object
+    change = surface(donor, 0.125)
+    change.levels = 0
+    change.render_levels = 1
+    donor.data.shape_keys.key_blocks[1].slider_min = -0.5
+    donor.vertex_groups["Skin"].lock_weight = True
+    geometry, weights, grids = mesh.capture(donor.data), rig.capture_skin(donor), sculpt.capture(donor)
+
+    branch(0)
+    obj = bpy.context.object
+    mod = surface(obj, 0.25)
+    obj.active_shape_key_index = 1
+    keys = obj.data.shape_keys
+    keys.key_blocks[1].keyframe_insert(data_path="value", frame=1)
+    action = keys.animation_data.action
+    curves = animation.capture(keys)
+    before, skin, detail = mesh.capture(obj.data), rig.capture_skin(obj), sculpt.capture(obj)
+    ids = set(bpy.data.meshes), set(bpy.data.objects), set(bpy.data.shape_keys)
+
+    def verify(state, groups, displacement):
+        assert obj.data.shape_keys == keys and keys.animation_data.action == action
+        assert animation.capture(keys) == curves and obj.active_shape_key_index == 1
+        assert mesh.capture(obj.data) == state and rig.capture_skin(obj) == groups
+        assert sculpt.capture(obj, displacement) == displacement
+        assert ids == (set(bpy.data.meshes), set(bpy.data.objects), set(bpy.data.shape_keys))
+
+    def reject(state, groups, displacement):
+        try:
+            objectstructure.replace(obj, state, before, groups, displacement)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid replacement accepted")
+        verify(before, skin, detail)
+
+    reject(geometry | {"shape:1": geometry["shape:1"] | {"relative": 1}}, weights, grids)
+    reject(geometry | {"shape_value:1": -3.0}, weights, grids)
+    reject(geometry, weights | {"group/Skin": [1, *weights["group/Skin"][1:]]}, grids)
+    reject(geometry, weights, grids | {"settings": grids["settings"] | {"quality": mod.quality + 1}})
+
+    apply = editstructure._controls
+    committed = []
+
+    def fail(owner, state, *args):
+        apply(owner, state, *args)
+        if state is geometry:
+            assert mod.levels == 0 and mod.render_levels == 1
+            assert keys.key_blocks[1].slider_min == -0.5 and owner.vertex_groups["Skin"].lock_weight
+            committed.append(True)
+            raise ValueError("Simulated late failure")
+
+    with patch.object(editstructure, "_controls", fail):
+        reject(geometry, weights, grids)
+    assert committed == [True]
+    objectstructure.replace(obj, geometry, before, weights, grids)
+    verify(geometry, weights, grids)
+    print("Animated Object Mode controls, grids and late rollback passed")
 
 
 def recovery_grids():
@@ -313,3 +430,5 @@ bpy.ops.wm.read_factory_settings(use_empty=False)
 animated_owner()
 bpy.ops.wm.read_factory_settings(use_empty=False)
 recovery_grids()
+bpy.ops.wm.read_factory_settings(use_empty=False)
+object_controls()

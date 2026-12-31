@@ -106,6 +106,26 @@ def roundtrip(keyed, weighted):
     if keyed:
         left.data.shape_keys.key_blocks["Mouth"].slider_min = -0.5
     new = read(left, old[0])
+    if keyed and weighted:
+        # The extrusion was performed on the first non-Basis key. The other
+        # editor works on its animated dependent key with a different UID
+        # and a reversed vertex group order.
+        from blend_together import topobundle
+        mouth = right.data.shape_keys.key_blocks["Mouth"]
+        mouth.slider_max = 2.0
+        mouth.value = 0.25
+        right.vertex_groups["Z"].lock_weight = True
+        local = read(right)
+        bundles = [{"mesh/Cage": g, "skin/Artist": w} for g, w in (old, new, local)]
+        merged = topobundle.merge("mesh/Cage", bundles)
+        assert merged and merged["mesh/Cage"]["shape:1"]["slider_min"] == -0.5
+        assert merged["mesh/Cage"]["shape:1"]["slider_max"] == 2.0
+        assert merged["mesh/Cage"]["shape_value:1"] == 0.25
+        assert all(merged["skin/Artist"]["group/" + k][0] for k in ("A", "Z"))
+        both = merged["mesh/Cage"], merged["skin/Artist"]
+        apply(left, both, new)
+        old, new = local, both
+        print("Animated non-Basis extrusion with independent group locks passed")
     state, skin = new
     b.faces.active = min(b.faces, key=lambda f: f.calc_center_median().z)
     b.faces.active.loops[0][b.loops.layers.uv.active].pin_uv = True

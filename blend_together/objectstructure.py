@@ -4,7 +4,7 @@
 import bmesh
 import bpy
 
-from . import editmesh, editstructure, gridstructure, mesh, rig, sculpt
+from . import editmesh, editstructure, gridstructure, mesh, rig, sculpt, shapes
 
 
 def _transfer(source, target):
@@ -31,40 +31,51 @@ def replace(obj, state, old, skin, detail):
         sculpt._check_keys(data)
     mesh._check_topology_change(data, [obj], staged_grids=True)
     editmesh._limits(state, bool(data.shape_keys))
-    if (old != mesh.capture(data, old) or state["shape_layout"] != old["shape_layout"] or
-            any(state.get(k) != old.get(k) for k in state.keys() | old.keys() if k.startswith("shape"))):
-        raise ValueError("Receive changes to the shape key layout and settings separately")
+    if (old != mesh.capture(data, old) or state["shape_layout"] != old["shape_layout"]
+            or state.get("shape_settings") != old.get("shape_settings")
+            or any(state[f"shape:{i}"]["relative"] != old[f"shape:{i}"]["relative"]
+                   for i in range(len(state["shape_layout"])))):
+        raise ValueError("Receive changes to the shape key layout and dependencies separately")
+    metadata = any(k.startswith("shape") and v != old.get(k) for k, v in state.items())
     prior = rig.capture_skin(obj)
     if bool(prior) != bool(skin) or skin and (
-            prior["groups"] != skin["groups"] or prior["modifiers"] != skin["modifiers"] or
-            any(prior["group/" + k][0] != skin["group/" + k][0] for k in skin["groups"])):
+            prior["groups"] != skin["groups"] or prior["modifiers"] != skin["modifiers"]):
         raise ValueError("Receive vertex group layout changes separately")
     if mod and any(detail["settings"].get(k) != getattr(mod, k)
-           for k in sculpt.OPTIONS + sculpt.LEVELS if hasattr(mod, k)):
-        raise ValueError("Receive display and subdivision settings separately")
+                   for k in sculpt.OPTIONS if hasattr(mod, k)):
+        raise ValueError("Receive subdivision settings separately")
+    options = editstructure._options(mod) if mod else {}
     with editstructure._stage(obj, state, skin) as staged:
         mapping = editstructure._mapping(data, staged.data, False)
         editmesh._local_layers(data, staged.data, mapping)
         if mod:
             gridstructure.stage(staged, detail)
+        incoming = editstructure._options(sculpt.modifier(staged)) if mod else {}
         # Rehearse on an independent copy. Keep the original ID, modifiers,
         # animation paths, materials and key UIDs when transferring the grids.
         trial = data.copy()
+        proxy = None
         try:
             _transfer(staged.data, trial)
+            if metadata:
+                proxy = bpy.data.objects.new(".BlendTogether-controls", trial)
+                shapes.apply((proxy, {}, None), state)
             if not editmesh._equivalent(mesh.capture(trial, state, owner_index={}), state, mesh._counts(trial)):
                 raise ValueError("Native conversion changed the cage")
         finally:
+            if proxy:
+                bpy.data.objects.remove(proxy, do_unlink=True)
             bpy.data.meshes.remove(trial, do_unlink=False)
         restore = data.copy()
         try:
             _transfer(staged.data, data)
-            obj.update_tag()
-            if rig.capture_skin(obj) != skin or mod and mod.total_levels != detail["topology"][1]:
+            editstructure._controls(obj, state, skin, incoming, metadata)
+            if rig.capture_skin(obj) != skin or mod and (
+                    mod.total_levels != detail["topology"][1] or editstructure._options(mod) != incoming):
                 raise ValueError("Multires topology replacement lost skin or levels")
         except Exception:
             _transfer(restore, data)
-            obj.update_tag()
+            editstructure._controls(obj, old, prior, options, metadata)
             raise
         finally:
             bpy.data.meshes.remove(restore, do_unlink=False)
