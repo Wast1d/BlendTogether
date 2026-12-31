@@ -881,7 +881,7 @@ class Scene:
         self.used_ids.add(key)
         objects[key] = obj
 
-    def apply_object(self, obj, fields, objects, scene):
+    def apply_object(self, obj, fields, objects, scene, state=None):
         if obj.mode != "OBJECT" and obj.mode != "SCULPT":
             raise ValueError("Object is busy")
         if "parent" in fields and obj.parent_type == "OBJECT":
@@ -907,7 +907,11 @@ class Scene:
             if any(spec.get("kind") == "NODES" and "group/" + spec.get("group", "") in self.failures
                    for spec in (stack or [])):
                 raise ValueError("Geometry Nodes group failed validation. Kept local modifiers.")
-            apply_modifiers(obj, stack)
+            # A joining client may still have an empty mesh. Validate Hook
+            # indices against the incoming cage that follows the modifier stack.
+            geometry = (state or {}).get("mesh/" + obj.data.name)
+            count = geometry["topology"]["counts"][0] if geometry else None
+            apply_modifiers(obj, stack, count)
         if fields.get("collections"):
             collections = set()
             for name in fields["collections"]:
@@ -1032,7 +1036,7 @@ class Scene:
                             self.apply_block(phase, key, values, previous.get(topic))
                     elif phase == "parent":
                         if topic not in self.failures:
-                            self.apply_object(objects[key], values, objects, scene)
+                            self.apply_object(objects[key], values, objects, scene, state)
                     else:
                         self.apply_block(phase, block_name(key), values, previous.get(topic))
                 except APPLY_ERRORS as exc:

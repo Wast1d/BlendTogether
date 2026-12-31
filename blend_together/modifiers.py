@@ -9,6 +9,7 @@ use a separate graph topic. File paths and bake settings stay local.
 import math
 
 import bpy
+from mathutils import Matrix
 
 from . import nodegroups
 
@@ -42,6 +43,11 @@ _DEFS = {
     "DECIMATE": ("Decimate", "decimate_type ratio iterations angle_limit use_collapse_triangulate "
                  "use_symmetry symmetry_axis vertex_group_factor use_dissolve_boundaries delimit", _WEIGHTS),
     "TRIANGULATE": ("Triangulate", "quad_method ngon_method min_vertices keep_custom_normals"),
+    "EDGE_SPLIT": ("EdgeSplit", "split_angle use_edge_angle use_edge_sharp"),
+    # Target and bone assignment can reset the center and inverse transform.
+    "HOOK": ("Hook", "object subtarget center matrix_inverse strength falloff_type falloff_radius "
+             "use_falloff_uniform vertex_indices", _WEIGHTS),
+    "UV_PROJECT": ("UVProject", "uv_layer projector_count projectors aspect_x aspect_y scale_x scale_y"),
     "WEIGHTED_NORMAL": ("WeightedNormal", "mode weight thresh keep_sharp use_face_influence", _WEIGHTS),
     "LATTICE": ("Lattice", "object strength", _WEIGHTS),
     "BOOLEAN": ("Boolean", "operation operand_type object collection solver double_threshold "
@@ -86,6 +92,7 @@ _DEFS = {
                                 "target min_dist max_dist falloff_type invert_falloff normalize", _MASK),
 }
 
+_MAX_HOOK_INDICES = 250_000
 _LIMITS = {"levels": 4, "render_levels": 6, "subsurf_levels": 4, "segments": 64,
            "count": 128, "iterations": 100, "steps": 128, "render_steps": 256}
 _OBJECT_TYPES = {
@@ -112,6 +119,8 @@ def _plain(value):
         return value
     if isinstance(value, bpy.types.ID):
         return value.name
+    if isinstance(value, Matrix):
+        return [list(row) for row in value]
     if isinstance(value, set):
         return sorted(value)
     return list(value)
@@ -122,6 +131,7 @@ def _shared(m):
     # calculations. Preserve them on the receiving side like a local modifier.
     return (m.type in MODIFIERS
             and not (m.type == "ARRAY" and m.fit_type != "FIXED_COUNT")
+            and not (m.type == "HOOK" and len(m.vertex_indices) > _MAX_HOOK_INDICES)
             and not (m.type == "BEVEL" and m.profile_type == "CUSTOM")
             and not (m.type == "CORRECTIVE_SMOOTH" and m.rest_source == "BIND")
             and getattr(m, "falloff_type", None) != "CURVE")
@@ -152,6 +162,20 @@ def _input_key(socket, shared):
     return "@" + str(socket.index) if shared else socket.identifier
 
 
+def _hook_indices(obj, modifier):
+    # Native sorting or welding may reorder memberships or map several
+    # indices to one point. Blender only remaps them on exiting Edit Mode.
+    raw = modifier.vertex_indices
+    if not len(raw):
+        return []
+    if obj.use_dynamic_topology_sculpting or obj.data.is_editmode:
+        return None
+    indices = sorted(set(raw))
+    if indices[0] < 0 or indices[-1] >= len(obj.data.vertices):
+        return None  # Stale bindings after a mesh replacement.
+    return indices
+
+
 def capture_modifiers(obj):
     if obj.type != "MESH":
         return None
@@ -159,7 +183,16 @@ def capture_modifiers(obj):
     for m in obj.modifiers:
         item = {"name": m.name, "kind": m.type}
         if _shared(m):
+            if m.type == "HOOK":
+                indices = _hook_indices(obj, m)
+                if indices is None:
+                    stack.append(item)
+                    continue
             item["props"] = {k: _plain(getattr(m, k)) for k in MODIFIERS[m.type]}
+            if m.type == "HOOK":
+                item["props"]["vertex_indices"] = indices
+            elif m.type == "UV_PROJECT":
+                item["props"]["projectors"] = [_plain(slot.object) for slot in m.projectors]
         elif m.type == "NODES" and m.node_group:
             item["group"] = m.node_group.name
             shared = nodegroups.can_bind(m.node_group)
@@ -201,6 +234,17 @@ def _numeric(value, key):
 
 
 def _validated(obj, kind, key, value, prop):
+    if key == "matrix_inverse":
+        if (not isinstance(value, list) or len(value) != 4
+                or any(not isinstance(row, list) or len(row) != 4 for row in value)):
+            raise ValueError("Invalid Hook inverse matrix")
+        for row in value:
+            for v in row:
+                _numeric(v, key)
+                if not prop.hard_min <= v <= prop.hard_max:
+                    raise ValueError("Out-of-range Hook inverse matrix")
+        # Assigning nested lists directly to RNA transposes the matrix.
+        return Matrix(value)
     if prop.type == "POINTER":
         return _reference(obj, kind, key, prop.fixed_type.identifier, value)
     if prop.type == "ENUM":
@@ -287,7 +331,7 @@ def _node_plan(m, item, shared=False):
     return changes
 
 
-def apply_modifiers(obj, stack):
+def apply_modifiers(obj, stack, vertex_count=None):
     """Validate references and fields first. Never remove an unsupported modifier."""
     if stack is None or obj.type != "MESH":
         return
@@ -339,6 +383,20 @@ def apply_modifiers(obj, stack):
         # Ignore known fields unavailable in the receiver's version of Blender.
         params = {k: _validated(obj, kind, k, values[k], p)
                   for k, p in MODIFIERS[kind].items() if k in values}
+        if kind == "HOOK":
+            indices = values.get("vertex_indices")
+            count = len(obj.data.vertices) if vertex_count is None else vertex_count
+            if (type(count) is not int or count < 0 or "matrix_inverse" not in params
+                    or not isinstance(indices, list) or len(indices) > _MAX_HOOK_INDICES
+                    or any(type(i) is not int or not 0 <= i < count or i >= 2**31 for i in indices)
+                    or any(indices[i - 1] >= indices[i] for i in range(1, len(indices)))):
+                raise ValueError("Invalid Hook membership or inverse matrix")
+            params["vertex_indices"] = indices
+        elif kind == "UV_PROJECT":
+            slots = values.get("projectors")
+            if not isinstance(slots, list) or len(slots) != params.get("projector_count"):
+                raise ValueError("Invalid UV projector list")
+            params["projectors"] = [_reference(obj, kind, "projectors", "Object", v) for v in slots]
         if kind == "SCREW" and params.get("iterations", 1) > 16:
             raise ValueError("Screw iterations exceed preview limit")
         wanted[name] = (kind, params)
@@ -368,7 +426,15 @@ def apply_modifiers(obj, stack):
                     raise
         if params is not None:
             for k, value in params.items():
-                if _plain(getattr(m, k)) != _plain(value):
+                if k == "vertex_indices":
+                    if list(m.vertex_indices) != value:
+                        m.vertex_indices_set(value)
+                        obj.update_tag()
+                elif k == "projectors":
+                    for slot, projector in zip(m.projectors, value, strict=True):
+                        if slot.object != projector:
+                            slot.object = projector
+                elif _plain(getattr(m, k)) != _plain(value):
                     setattr(m, k, value)
     # Even absent local anchors may have shifted as their neighbours moved.
     for index, name in enumerate(order):

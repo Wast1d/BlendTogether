@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 
 import bpy
+import numpy as np
+from mathutils import Matrix
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from blend_together.modifiers import MODIFIERS, apply_modifiers, capture_modifiers
@@ -47,6 +49,9 @@ def families(obj):
         "SMOOTH": dict(iterations=2, factor=0.125),
         "DECIMATE": dict(ratio=0.875, delimit={"UV", "SEAM"}),
         "TRIANGULATE": dict(min_vertices=5),
+        "EDGE_SPLIT": dict(split_angle=0.25, use_edge_sharp=False),
+        "HOOK": dict(object=origin, center=[0.25, 0.5, 0.75], strength=0.875, vertex_group="Root"),
+        "UV_PROJECT": dict(uv_layer="UVMap", aspect_x=1.5, scale_y=0.5, projector_count=3),
         "WEIGHTED_NORMAL": dict(weight=25),
         "LATTICE": dict(object=cage, strength=0.375),
         "BOOLEAN": dict(object=target, operation="UNION"),
@@ -129,6 +134,132 @@ def deform(obj, cage):
     obj.modifiers.clear()
 
 
+def evaluated(obj):
+    bpy.context.view_layer.update()
+    data = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    return (np.asarray([tuple(v.co) for v in data.vertices]),
+            np.asarray([tuple(uv.vector) for uv in data.uv_layers["UVMap"].uv]))
+
+
+def bindings(obj):
+    origin = bpy.data.objects["Origin"]
+    camera = bpy.data.objects["Camera"]
+    base, uv = evaluated(obj)
+    hook = obj.modifiers.new("Handles", "HOOK")
+    hook.object = origin
+    hook.center = (0.25, 0.5, 0.75)
+    hook.vertex_indices_set([7, 0, 3])
+    hook.matrix_inverse = Matrix.Translation((0.25, -0.75, 0.5))
+    origin.location = (1, 0, 0)
+    expected = base.copy()
+    expected[[0, 3, 7]] += (1.25, -0.75, 0.5)
+    assert np.allclose(evaluated(obj)[0], expected)
+    project = obj.modifiers.new("Project", "UV_PROJECT")
+    project.uv_layer = "UVMap"
+    project.projector_count = 3
+    project.projectors[0].object = camera
+    project.projectors[2].object = origin
+    project.aspect_y = 1.5
+    split = obj.modifiers.new("Split", "EDGE_SPLIT")
+    split.split_angle = 0.125
+    coords, projected = evaluated(obj)
+    assert len(coords) == 24 and not np.allclose(uv, projected)
+    stack = wire(capture_modifiers(obj))
+    assert stack[0]["props"]["vertex_indices"] == [0, 3, 7]
+    assert stack[1]["props"]["projectors"] == ["Camera", None, "Origin"]
+    obj.modifiers.clear()
+    apply_modifiers(obj, stack)
+    assert capture_modifiers(obj) == stack
+    actual, mapped = evaluated(obj)
+    assert np.allclose(actual, coords) and np.allclose(mapped, projected)
+
+    # Rebinding the object normally resets Blender's stored Hook transform.
+    revised = wire(stack)
+    revised[0]["props"].update(object="Camera", vertex_indices=[1, 2])
+    revised[1]["props"].update(projector_count=1, projectors=["Origin"])
+    apply_modifiers(obj, revised)
+    assert capture_modifiers(obj) == revised
+    apply_modifiers(obj, stack)
+    assert capture_modifiers(obj) == stack
+    assert np.allclose(evaluated(obj)[1], projected)
+    for index, key, bad in [
+            (0, "object", obj.name), (0, "object", "missing"),
+            (0, "vertex_indices", [-1]), (0, "vertex_indices", [8]),
+            (0, "vertex_indices", [1, 1]), (0, "vertex_indices", [2, 1]),
+            (0, "vertex_indices", [True]), (0, "vertex_indices", [0.5]),
+            (0, "matrix_inverse", [[0.0] * 4] * 3),
+            (0, "matrix_inverse", [[float("nan")] * 4] * 4),
+            (1, "projectors", [None]), (1, "projectors", [None, "missing", None]),
+            (1, "projectors", [None, obj.name, None]), (1, "projector_count", 11),
+            (2, "split_angle", -1.0)]:
+        invalid = wire(stack)
+        invalid[index]["props"][key] = bad
+        invalid[0]["props"]["strength"] = 0.875
+        reject(obj, invalid)
+
+    group = {"name": "Handles", "kind": "HOOK", "props": dict(stack[0]["props"])}
+    group["props"].update(vertex_group="Root", vertex_indices=[])
+    obj.vertex_groups["Root"].add([2, 5], 0.5, "REPLACE")
+    apply_modifiers(obj, [group])
+    expected = base.copy()
+    expected[[2, 5]] += (0.625, -0.375, 0.25)
+    assert np.allclose(evaluated(obj)[0], expected)
+    # A custom falloff remains a local stack anchor.
+    hook = obj.modifiers["Handles"]
+    hook.falloff_type = "CURVE"
+    assert "props" not in capture_modifiers(obj)[0]
+    reject(obj, [group])
+    apply_modifiers(obj, [])
+    assert list(obj.modifiers) == [hook]
+    obj.modifiers.clear()
+    print("Hook bindings, UV projectors and split geometry passed")
+
+
+def indexed_cage():
+    data = bpy.data.meshes.new("Dense cage")
+    obj = linked("Dense handles", data)
+    data.vertices.add(250_001)
+    data.update()
+    hook = obj.modifiers.new("Dense hook", "HOOK")
+    hook.show_viewport = False
+    hook.vertex_indices_set(list(range(250_001)))
+    assert "props" not in capture_modifiers(obj)[0]
+    hook.vertex_indices_set(list(range(250_000)))
+    stack = wire(capture_modifiers(obj))
+    obj.modifiers.clear()
+    apply_modifiers(obj, stack)
+    assert capture_modifiers(obj) == stack
+    reject(obj, [dict(stack[0], props=dict(stack[0]["props"], vertex_indices=list(range(250_001))))])
+    data.clear_geometry()
+    assert "props" not in capture_modifiers(obj)[0]
+    reject(obj, stack)
+    data.vertices.add(4)
+    data.update()
+    stack[0]["props"]["vertex_indices"] = [0, 3]
+    apply_modifiers(obj, stack)
+    assert capture_modifiers(obj) == stack
+    bpy.data.objects.remove(obj, do_unlink=True)
+    bpy.data.meshes.remove(data)
+    print("Dense Hook, stale indices and membership recovery passed")
+
+
+def reordered_hook(obj):
+    hook = obj.modifiers.new("Sort", "HOOK")
+    hook.vertex_indices_set([2, 4, 5, 7])
+    original = {tuple(obj.data.vertices[i].co) for i in hook.vertex_indices}
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    assert bpy.ops.mesh.sort_elements(type="REVERSE", elements={"VERT"}) == {"FINISHED"}
+    assert "props" not in capture_modifiers(obj)[0]
+    bpy.ops.object.mode_set(mode="OBJECT")
+    stack = wire(capture_modifiers(obj))
+    obj.modifiers.clear()
+    apply_modifiers(obj, stack)
+    assert {tuple(obj.data.vertices[i].co) for i in obj.modifiers[0].vertex_indices} == original
+    obj.modifiers.clear()
+    print("Hook membership survived native vertex renumbering")
+
+
 def mixed_stack(obj):
     bevel = obj.modifiers.new("Edges", "BEVEL")
     rig = obj.modifiers.new("Armature", "ARMATURE")
@@ -197,7 +328,10 @@ def node_inputs(obj):
 
 cube = bpy.data.objects["Cube"]
 deform(cube, families(cube))
+bindings(cube)
+indexed_cage()
 mixed_stack(cube)
 compatible_solver(cube)
 node_inputs(cube)
+reordered_hook(cube)
 print(f"Passed {len(MODIFIERS)} modifier families, evaluated Lattice, mixed stack and Geometry Nodes inputs")

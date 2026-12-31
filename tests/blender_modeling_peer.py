@@ -6,6 +6,7 @@ from pathlib import Path
 
 import bpy
 import numpy as np
+from mathutils import Matrix
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_advanced as peer
@@ -124,6 +125,71 @@ def shared_cage(session, obj, cube, initial, final):
     assert obj.vertex_groups["Falloff"].weight(7) == 0.625
 
 
+def modifier_bindings(session):
+    # The receiver creates these objects and their bindings before the
+    # incoming geometry has been written to the empty local mesh.
+    if peer.host:
+        bpy.ops.mesh.primitive_cube_add()
+        obj = bpy.context.object
+        obj.name = "Projected"
+        pin = bpy.data.objects.new("Handle", None)
+        bpy.context.scene.collection.objects.link(pin)
+        hook = obj.modifiers.new("Pin", "HOOK")
+        hook.object = pin
+        hook.vertex_indices_set([0, 3, 7])
+        hook.matrix_inverse = Matrix.Translation((0.125, -0.5, 0.25))
+        proj = obj.modifiers.new("Project", "UV_PROJECT")
+        proj.uv_layer = "UVMap"
+        proj.projector_count = 2
+        proj.projectors[0].object = bpy.data.objects["Camera"]
+        proj.projectors[1].object = pin
+        obj.modifiers.new("Sharp", "EDGE_SPLIT").split_angle = 0.125
+        bpy.context.view_layer.update()
+        peer.wait("projected")
+    else:
+        peer.until("projected cube", lambda: "Projected" in bpy.data.objects and
+                   len(bpy.data.objects["Projected"].modifiers) == 3)
+        obj = bpy.data.objects["Projected"]
+        pin = bpy.data.objects["Handle"]
+        peer.signal("projected")
+
+    def verify(tag):
+        bpy.context.view_layer.update()
+        data = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+        xyz = np.asarray([tuple(v.co) for v in data.vertices])
+        uv = np.asarray([tuple(elt.vector) for elt in data.uv_layers["UVMap"].uv])
+        assert len(xyz) == 24 and len(uv) == 24
+        packed = np.concatenate((xyz, uv), axis=1)
+        np.save(peer.folder / (tag + peer.role + ".npy"), packed)
+        barrier(tag)
+        assert np.allclose(packed, np.load(peer.folder / (tag + peer.other + ".npy")), atol=1e-6)
+        return packed
+
+    peer.until("stack acknowledgement", lambda: not session.replica.waiting and not session.replica.pending)
+    hooked, project, split = obj.modifiers
+    assert hooked.object == pin and list(hooked.vertex_indices) == [0, 3, 7]
+    assert project.projectors[1].object == pin and split.type == "EDGE_SPLIT"
+    before = verify("projected-before")
+
+    def adjust():
+        if peer.host:
+            pin.location.y = 0.375
+        else:
+            hooked.vertex_indices_set([1, 5])
+            hooked.strength = 0.25
+            project.projector_count = 1
+            project.scale_y = 0.5
+            obj.update_tag()
+
+    race("modify-projection", adjust)
+    assert list(hooked.vertex_indices) == [1, 5] and hooked.strength == 0.25
+    assert project.projector_count == 1 and project.scale_y == 0.5 and pin.location.y == 0.375
+    after = verify("projected-after")
+    assert not np.allclose(before[:, :3], after[:, :3])
+    assert not np.allclose(before[:, 3:], after[:, 3:])
+    print(peer.role, "live Hook membership, projector slots and split geometry passed", flush=True)
+
+
 def run():
     cube = bpy.data.objects["Cube"]
     initial = positions(cube).reshape(-1, 3)
@@ -179,6 +245,7 @@ def run():
                    tuple(cube.data.uv_layers[0].uv[0].vector) == (0.3125, 0.6875))
         assert len(cube.data.polygons) == 24 and cube.modifiers["Warp"].object == obj
         peer.signal("mesh")
+    modifier_bindings(session)
     assert not session.adapter.failures and not session.replica.conflicts
     if not peer.host:
         peer.wait("ok")
