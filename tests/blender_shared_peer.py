@@ -4,11 +4,63 @@ from pathlib import Path
 import sys
 import time
 
+import bmesh
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_advanced as peer
-from blend_together import register, shaders, ui, unregister
+from peer_race import race
+from blend_together import mesh, register, shaders, ui, unregister
+
+
+def layer_race(room, cube):
+    """Both artists create the same sparse layers before either can poll."""
+    bpy.ops.object.select_all(action="DESELECT")
+    cube.select_set(True)
+    bpy.context.view_layer.objects.active = cube
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.context.view_layer.update()
+    room.process([], time.monotonic())
+    assert not room.replica.waiting
+    i = 0 if peer.host else -1
+
+    def initialize():
+        bm = bmesh.from_edit_mesh(cube.data)
+        bm.loops.layers.uv.new("New UV")
+        bm.verts.layers.float_color.new("Paint")
+        bm.loops.layers.color.new("Tint")
+        bm.edges.layers.float.new("crease_edge")
+        bm.verts.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        loop = next(iter(bm.faces[i].loops))
+        loop[bm.loops.layers.uv["New UV"]].uv = (0, 0.75) if peer.host else (0.5, 0)
+        loop[bm.loops.layers.color["Tint"]] = (1, 0, 0, 1) if peer.host else (0, 0, 1, 1)
+        bm.verts[i][bm.verts.layers.float_color["Paint"]] = (
+            (2, 1, 0, 0.5) if peer.host else (0, 1, 0, 1))
+        bm.edges[i].seam = True
+        bm.edges[i][bm.edges.layers.float["crease_edge"]] = 0.75
+        bmesh.update_edit_mesh(cube.data, destructive=True)
+
+    race("new-layers", initialize)
+    assert cube.mode == "EDIT"
+    bm = bmesh.from_edit_mesh(cube.data)
+    uv = bm.loops.layers.uv["New UV"]
+    tint = bm.loops.layers.color["Tint"]
+    paint = bm.verts.layers.float_color["Paint"]
+    crease = bm.edges.layers.float["crease_edge"]
+    loops = [loop for face in bm.faces for loop in face.loops]
+    assert {tuple(loop[uv].uv) for loop in loops} == {(0, 0), (0, 0.75), (0.5, 0)}
+    assert {tuple(loop[tint]) for loop in loops} == {(1, 1, 1, 1), (1, 0, 0, 1), (0, 0, 1, 1)}
+    assert {tuple(v[paint]) for v in bm.verts} == {(1, 1, 1, 1), (2, 1, 0, 0.5), (0, 1, 0, 1)}
+    assert sum(e.seam for e in bm.edges) == 2
+    assert sum(e[crease] for e in bm.edges) == 1.5
+    bpy.ops.object.mode_set(mode="OBJECT")
+    state = room.replica.server["mesh/" + cube.data.name]
+    actual = mesh.capture(cube.data)
+    assert {k: v for k, v in state.items() if k.startswith("a:")} == {
+        k: v for k, v in actual.items() if k.startswith("a:")}
+    print(peer.role, "Same-name UV, corner color, point color, crease and seam creation passed")
 
 
 def run():
@@ -109,6 +161,7 @@ def run():
     assert not room.replica.waiting and not room.replica.pending
     assert not room.replica.conflicts, room.replica.conflicts
     assert not room.adapter.failures, room.adapter.failures
+    layer_race(room, cube)
     peer.signal("ok")
     peer.wait("ok", False)
 

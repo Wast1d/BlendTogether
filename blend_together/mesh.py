@@ -19,6 +19,7 @@ from . import shapes
 
 CHUNK = 256
 _MAX_BYTES = 192 * 1024**2  # Total uncompressed payload per mesh.
+_MAX_UVS = 8
 _CACHE_BYTES = 64 * 1024**2
 _cache = OrderedDict()
 _cache_bytes = 0
@@ -210,6 +211,41 @@ def _distinct_face_sets(old, ours, theirs, packed):
     return renamed, _pack(renamed)
 
 
+def _new_map(ours, theirs, local, remote, kind):
+    """Combine sparse writes on newly allocated blank UV and paint layers."""
+    # Unlike a scalar flag, the origin used by a copied or unwrapped map is
+    # unknown. Require a strict majority of Blender's blank value on *each*
+    # branch. Keep competing coordinates or colors as whole elements.
+    width = _FORMAT[kind][2]
+    blank = 0 if kind == "FLOAT2" else 1
+    left, right = ours.reshape(-1, width), theirs.reshape(-1, width)
+    size = len(left)
+    local_count = remote_count = 0
+    collision = False
+    result = None
+    step = (256 * 1024) // width
+    for start in range(0, size, step):
+        region = slice(start, start + step)
+        a, b = left[region], right[region]
+        painted = np.any(a != blank, axis=1)
+        taken = np.any(b != blank, axis=1)
+        local_count += np.count_nonzero(painted)
+        remote_count += np.count_nonzero(taken)
+        if max(local_count, remote_count) * 2 >= size:
+            return remote, True
+        collision |= bool(np.any(painted & taken & np.any(a != b, axis=1)))
+        keep = painted & ~taken
+        if keep.any():
+            if result is None:
+                result = right.copy()
+            np.copyto(result[region], a, where=keep[:, None])
+    if result is None:
+        return remote, collision
+    if np.array_equal(result, left):
+        return local, collision
+    return [*local[:2], _pack(result)], collision
+
+
 def merge_attribute(key, base, local, remote, counts):
     """Merge a supported attribute on unchanged topology, including UV and color channels."""
     topology_bytes = _topology_bytes(counts)
@@ -222,8 +258,12 @@ def merge_attribute(key, base, local, remote, counts):
     name = key[2:]
     # A missing mask means unmasked, including after Blender's clear mask
     # operator removes the attribute. Native first face sets start from ID 1.
-    first_sets = name == ".sculpt_face_set" and base is None and len(present) == 2
-    if len(present) != 3 and name != ".sculpt_mask" and not first_sets:
+    # Only use implicit backgrounds on first creation. A dropped map
+    # competing with paint is still a deletion conflict. Material indices
+    # can refer to competing slot lists and require a shared ancestor.
+    first = base is None and local is not None and remote is not None and name != "material_index"
+    first_sets = name == ".sculpt_face_set" and first
+    if len(present) != 3 and name != ".sculpt_mask" and not first:
         return remote, True
     if any(v[:2] != present[0][:2] for v in present[1:]):
         return remote, True
@@ -236,6 +276,8 @@ def merge_attribute(key, base, local, remote, counts):
     default = 1 if first_sets else 0
     a, b, c = (_decode_attribute(name, v[2], dtype, count, nbytes) if v is not None else
                np.broadcast_to(np.array(default, dtype), (count,)) for v in layers)
+    if first and kind in {"FLOAT2", "FLOAT_COLOR", "BYTE_COLOR"}:
+        return _new_map(b, c, local, remote, kind)
     ours, theirs = local and local[2], remote and remote[2]
     if name == ".sculpt_face_set":
         if first_sets and (b.min(initial=1) < 1 or c.min(initial=1) < 1):
@@ -359,7 +401,7 @@ def capture(mesh, previous=None, owner_index=None):
             raise ValueError("Non-finite mesh positions")
         _position_blocks(result, positions, previous)
     size = _topology_bytes(counts) + positions.nbytes
-    layers = 0
+    layers = uvs = 0
     for attr in mesh.attributes:
         domain, kind = attr.domain, attr.data_type
         if not _supported(attr.name, domain, kind):
@@ -367,7 +409,10 @@ def capture(mesh, previous=None, owner_index=None):
         prop, dtype, count, nbytes = _attr_layout(counts, domain, kind)
         size += nbytes
         layers += 1
-        if size > _MAX_BYTES or layers > 128:
+        # Generic FLOAT2 attributes can bypass Blender's UV creation
+        # limit. Do not send a layout that a receiver cannot apply.
+        uvs += kind == "FLOAT2"
+        if size > _MAX_BYTES or layers > 128 or uvs > _MAX_UVS:
             raise ValueError("Mesh attributes exceed transfer limits")
         values = np.empty(count, dtype)
         if count:
@@ -461,13 +506,22 @@ def _read_attributes(state, counts, previous):
         prop, dtype, count, nbytes = _attr_layout(counts, domain, kind)
         size += nbytes
         uvs += kind == "FLOAT2"
-        if size > _MAX_BYTES or len(attributes) >= 128 or uvs > 8:
+        if size > _MAX_BYTES or len(attributes) >= 128 or uvs > _MAX_UVS:
             raise ValueError("Mesh attributes exceed transfer limits")
         values = None
         if previous is None or previous.get(key) != value:
             values = _decode_attribute(name, packed, dtype, count, nbytes)
         attributes[name] = (domain, kind, prop, values)
     return attributes
+
+
+def valid_layer_layout(state):
+    """Check the combined domains and limits without decoding layer data."""
+    try:
+        _read_attributes(state, state["topology"]["counts"], state)
+    except (ValueError, KeyError, TypeError, IndexError):
+        return False
+    return True
 
 
 def _build(mesh, counts, indices, positions):

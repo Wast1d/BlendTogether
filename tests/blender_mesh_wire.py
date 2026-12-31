@@ -141,5 +141,95 @@ def weights():
         assert remote.server == current == client(room, "late").server
 
 
+def new_maps():
+    """Reconnect overlapping uploads and restore the losing branch on a new-layer tie."""
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=45, y_subdivisions=45)
+    data = bpy.context.object.data
+    base = mesh.capture(data)
+    for domain, kind in (("CORNER", "FLOAT2"), ("CORNER", "BYTE_COLOR"), ("POINT", "FLOAT_COLOR")):
+        key = "a:New:" + kind
+        width = 2 if kind == "FLOAT2" else 4
+        size = len(data.loops if domain == "CORNER" else data.vertices)
+        blank = np.full((size, width), 0 if width == 2 else 1, "<f4")
+        a = (0, 0.75) if width == 2 else (0, 1, 0, 1)
+        b = (0.25, 0) if width == 2 else (1, 0, 0, 1)
+
+        def make(*updates):
+            layer = blank.copy()
+            for index, value in updates:
+                layer[index] = value
+            return base | {key: [domain, kind, mesh._pack(layer)]}
+
+        def fresh(state, revision):
+            wire_state = layerwire.flatten(state, layerwire.layers(state), mesh)
+            return dict(client="artist", revision=revision, state={TOPIC: wire_state})
+
+        def resume(left, right, expected, conflict=False):
+            replica = sync.Replica(fresh(base, 1), mesh)
+            replica.observe({TOPIC: base}, {TOPIC: left})
+            assert replica.outgoing()
+            replica.resume(fresh(right, 2))
+            assert replica.wanted[TOPIC] == expected
+            assert replica.conflicts == ({TOPIC} if conflict else set())
+            assert replica.recovery == ({TOPIC: left} if conflict else {})
+            mesh.apply(data, expected)
+            assert mesh.capture(data) == expected
+
+        left, right = make((0, a)), make((-1, b))
+        both = make((0, a), (-1, b))
+        resume(left, right, both)
+        resume(right, left, both)
+        # Keep the entire winning UV or RGBA element. The two values
+        # deliberately differ on complementary channels.
+        resume(make((0, a), (-1, a)), right, both, True)
+        resume(make((slice(0, (size + 1) // 2), a)), right, right, True)
+        resume(make((slice(None), b)), right, right, True)
+        conflicts = set()
+        assert sync.merge(TOPIC, left, base, both, conflicts, mesh) == both
+        assert conflicts == {TOPIC}
+        mesh.apply(data, base)
+    print("New UV and color layer reconnect, overlap, dense conflicts and recovery passed")
+
+
+def layer_capacity():
+    bpy.ops.mesh.primitive_cube_add()
+    data = bpy.context.object.data
+    for _ in range(7 - len(data.uv_layers)):
+        data.uv_layers.new(name="Common")
+    base = mesh.capture(data)
+    data.uv_layers.new(name="Local")
+    data.vertices[0].co.z = 3.0
+    ours = mesh.capture(data)
+    mesh.apply(data, base)
+    data.uv_layers.new(name="Remote")
+    theirs = mesh.capture(data)
+    expected = theirs | {"p:0": ours["p:0"]}
+    client = sync.Replica(dict(client="a", revision=1, state={TOPIC: base}), mesh)
+    client.observe({TOPIC: base}, {TOPIC: ours})
+    client.resume(dict(client="a", revision=2, state={TOPIC: theirs}))
+    assert client.wanted[TOPIC] == expected, client.wanted[TOPIC].keys()
+    assert client.conflicts == {TOPIC} and client.recovery == {TOPIC: ours}
+    mesh.apply(data, expected, theirs)
+    assert len(data.uv_layers) == 8 and mesh.capture(data) == expected
+    assert set(client.outgoing()["changes"][TOPIC]) == {"p:0"}
+    # Blender's generic attribute API can bypass the UV editor's limit.
+    try:
+        extra = data.attributes.new("Ninth", "FLOAT2", "CORNER")
+    except RuntimeError:
+        extra = None
+    if extra:
+        try:
+            mesh.capture(data)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Sent a ninth UV map to a client that cannot apply it")
+        data.attributes.remove(extra)
+    assert mesh.capture(data) == expected
+    print("Competing eighth UV maps preserved one layout and independent movement")
+
+
 run()
 weights()
+new_maps()
+layer_capacity()

@@ -255,6 +255,7 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
             conflicts.add(topic)
         return result
     merged = remote.copy()
+    new_layer = False
     for key in local.keys() | base.keys():
         original = base.get(key, MISSING)
         ours = local.get(key, MISSING)
@@ -323,6 +324,17 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
             merged.pop(key, None)
         else:
             merged[key] = ours
+            if (topic.startswith("mesh/") and key.startswith("a:") and
+                    (not isinstance(original, list) or not isinstance(ours, list)
+                     or original[:2] != ours[:2])):
+                new_layer = True
+    if new_layer and geometry is not None and not geometry.valid_layer_layout(merged):
+        # Both artists can legally create their eighth UV map. Do not send
+        # a ninth map or apply just half a rename. Preserve other edits and
+        # let the regular conflict path retain the artist's original layers.
+        conflicts.add(topic)
+        merged = {k: v for k, v in merged.items() if not k.startswith("a:")}
+        merged.update((k, v) for k, v in remote.items() if k.startswith("a:"))
     if topic.startswith("compositor/") and geometry is not None:
         from . import compositor
         if not compositor.valid_merge(merged):
