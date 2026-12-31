@@ -229,6 +229,7 @@ class Session:
         self.reconnecting = 0
         self.resume_at = self.next_ping = 0
         self.ping_id = 0
+        self.write_wait = None
         self.ping_at = self.latency = None
         self.awaiting_seed = False
         self.last_frame = bpy.context.scene.frame_current_final
@@ -668,6 +669,7 @@ class Session:
         if self.link:
             self.link.close()
         self.link = None
+        self.write_wait = None
         self.resume_at = now + min(0.5 * 2**self.reconnecting, 8)
         self.reconnecting += 1
         self.inbox.clear()
@@ -685,9 +687,12 @@ class Session:
         if not bpy.app.online_access:
             raise RuntimeError("Online access disabled")
         self.adapter.scene()
-        if self.awaiting_seed and now - max(self.started, self.link.last_read if self.link else 0) > 305:
+        # A modal tool or render can hold a fully received welcome or seed
+        # for minutes. Only time out a missing frame, not its application.
+        if self.awaiting_seed and not self.inbox and now - max(
+                self.started, self.link.last_read if self.link else 0) > 305:
             raise TimeoutError("The first artist did not send the scene. Rejoin to retry.")
-        if not self.replica and now - (self.link.last_read if self.link else self.started) > 35:
+        if not self.replica and not self.inbox and now - (self.link.last_read if self.link else self.started) > 35:
             stage = "starting the relay" if not self.link else "waiting for room data"
             raise TimeoutError(f"Timed out {stage}")
         if self.reconnecting and now < self.resume_at:
@@ -706,8 +711,18 @@ class Session:
             except OSError as exc:
                 return self.interrupted(now, exc)
         try:
+            pending = len(self.link.pending)
             messages = self.link.poll()
-            if self.reconnecting and now - self.link.last_read > 35:
+            # Pings wait behind outbound frames. A half-open socket can
+            # otherwise strand local edits forever, even if presence keeps
+            # arriving. Measure write progress, not the total upload time.
+            if not self.link.pending:
+                self.write_wait = None
+            elif self.write_wait is None or len(self.link.pending) < pending:
+                self.write_wait = now
+            elif now - self.write_wait > 35:
+                raise TimeoutError("Upload to relay stalled")
+            if self.reconnecting and not self.inbox and now - self.link.last_read > 35:
                 raise TimeoutError("Timed out resuming the session")
             if self.ping_at is not None and now - max(self.ping_at, self.link.last_read) > 35:
                 raise TimeoutError("No response from relay")

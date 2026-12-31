@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import time
+from unittest.mock import patch
 
 import bmesh
 import bpy
@@ -32,6 +33,12 @@ def run():
     room = p.session = ui.active = p.Session(
         "127.0.0.1", int(p.port), p.role, p.token, p.host,
         fingerprint="" if p.host else cert.read_text(), tls=True)
+    if not p.host:
+        with patch.object(room, "modal_state", return_value=(False, True)):
+            p.until("initial welcome", lambda: room.inbox and room.inbox[0]["type"] == "welcome")
+            room.link.last_read -= 36
+            room.tick()
+            assert room.replica is None and room.inbox
     p.until("initial state", lambda: room.replica and room.replica.revision == 1)
     if p.host:
         cert.write_text(room.fingerprint)
@@ -106,6 +113,51 @@ def run():
     assert room.replica.revision == 5 and not room.replica.pending
     assert camera.dof.aperture_ratio == 2 and camera.dof.focus_distance == (3 if p.host else 5)
     assert room.replica.server["camera/" + camera.name]["dof"]["focus_distance"] == 3
+    # A full TCP send window can persist without an error, preventing even
+    # the next ping from leaving. Keep the receiver's relay alive, simulate
+    # a blocked writer and advance only this Blender client's watchdog.
+    p.signal("before-stall")
+    p.wait("before-stall", False)
+    if not p.host:
+        previous = room.replica.client
+        room.link.flush = lambda: True
+        room.ping_at = None
+        bm.verts[1].co.x = 11
+        bmesh.update_edit_mesh(data, destructive=False)
+        room.process([], time.monotonic())
+        assert room.replica.waiting and room.link.pending
+        room.tick()
+        with patch("blend_together.session.time") as clock:
+            # One byte of progress across the threshold keeps the transfer
+            # alive. No bytes from this simulated upload reach the socket.
+            clock.monotonic.return_value = time.monotonic() + 36
+            room.link.flush = lambda: room.link.pending.pop() is not None
+            room.tick()
+            assert room.link and room.link.pending and not room.reconnecting
+            room.link.flush = lambda: True
+            clock.monotonic.return_value += 36
+            room.tick()
+        assert room.reconnecting == 1 and not room.link, "Stalled upload was never retried"
+        room.resume_at = 0
+        # While an operator has the scene locked, a complete welcome can
+        # wait in the inbox for longer than the transport timeout.
+        with patch.object(room, "modal_state", return_value=(False, True)):
+            p.until("queued welcome", lambda: room.inbox and room.inbox[0]["type"] == "welcome")
+            restored = room.link
+            restored.last_read -= 36
+            room.tick()
+            assert room.link is restored and room.inbox, "Discarded a queued welcome"
+        p.signal("stalled")
+    else:
+        p.wait("stalled", False)
+    p.until("retry upload", lambda: room.replica.revision >= 6 and not room.replica.waiting
+            and not room.replica.pending and len(room.peers) == 2 and room.latency is not None)
+    if not p.host:
+        assert room.replica.client != previous
+    assert room.replica.revision == 6 and not room.replica.conflicts and not room.deferred
+    assert data.is_editmode and bm.verts[1].co.x == 11
+    assert room.replica.server["mesh/" + data.name] == editmesh.capture(data)
+    print(p.role, "Stalled TLS upload and delayed welcome recovered", flush=True)
     p.signal("ok")
     p.wait("ok", False)
     print(p.role, "TLS resume, lost ACK and offline mesh edits passed", flush=True)
