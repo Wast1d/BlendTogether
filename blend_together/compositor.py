@@ -71,6 +71,14 @@ def _graphs(scene):
     return [(None, scene.node_tree)] if scene.use_nodes and scene.node_tree else []
 
 
+def images(scene):
+    """Image dependencies of a successfully captured graph, keyed for textures."""
+    return {node.image.name: node.image
+            for _, tree in _graphs(scene) if tree
+            for node in tree.nodes
+            if node.bl_idname == "CompositorNodeImage" and node.image and not node.image.library}
+
+
 def _controls(node):
     if node.bl_idname == "NodeReroute":
         return

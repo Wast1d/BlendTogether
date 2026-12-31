@@ -8,7 +8,7 @@ import sys
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from blend_together import compositor, sync  # noqa: E402
+from blend_together import compositor, sync, textures  # noqa: E402
 
 
 def wire(value):
@@ -81,10 +81,39 @@ def native_defaults(source, target):
     compositor.apply(target, None)
 
 
+def image_transfer(source, target, node):
+    original = node.image
+    name = original.name
+    original.pixels[0:4] = (1, 0, 0, 1)
+    original.update()
+    graph = wire(compositor.capture(source))
+    assert compositor.images(source) == {name: original}
+    payload = wire(textures.capture(original))
+    # Simulate another workstation where this image does not yet exist.
+    original.name = "Source copy"
+    reject(target, graph)
+    received = textures.apply(name, payload)
+    assert received.packed_file and not received.filepath
+    compositor.apply(target, graph)
+    assert compositor.images(target) == {name: received}
+    assert first(target).nodes[node.name].image == received
+    assert textures.capture(received) == payload
+    # An incoming paint stroke must keep the compositor's image reference.
+    original.pixels[1] = 0.75
+    original.update()
+    changed = wire(textures.capture(original))
+    assert changed != payload
+    assert textures.apply(name, changed, payload) == received
+    assert textures.capture(first(target).nodes[node.name].image) == changed
+    assert compositor.capture(target) == graph
+    node.image = received
+
+
 def run():
     source = bpy.context.scene
     target = bpy.data.scenes.new("Peer")
     assert transfer(source, target) is None
+    assert compositor.images(source) == {}
     native_defaults(source, target)
     tree, output = create(source)
     nodes = tree.nodes
@@ -113,12 +142,13 @@ def run():
     ramp = nodes.new("CompositorNodeValToRGB" if tree.is_embedded_data else "ShaderNodeValToRGB")
     ramp.color_ramp.elements.new(0.5).color = (0.25, 0.5, 0.75, 1)
     image = nodes.new("CompositorNodeImage")
-    image.image = bpy.data.images.new("Local image", width=4, height=4)
+    image.image = bpy.data.images.new("Local image", width=4, height=4, alpha=True)
     reroute = nodes.new("NodeReroute")
     for a, b in zip((render, exposure, adjust, glare, blur, reroute),
                     (exposure, adjust, glare, blur, reroute, output)):
         tree.links.new(a.outputs["Image"] if a != reroute else a.outputs[0],
                        b.inputs["Image"] if b != reroute else b.inputs[0])
+    image_transfer(source, target, image)
     base = transfer(source, target)
     other = first(target)
     assert other.nodes["Render"].scene == target
@@ -197,6 +227,7 @@ def run():
         assert len(target.compositor_effects) == 1
     compositor.apply(target, None)
     assert compositor.capture(target) is None
+    assert compositor.images(target) == {}
     transfer(source, target)
     print("Compositor tests passed", bpy.app.version_string)
 
