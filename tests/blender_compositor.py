@@ -296,6 +296,50 @@ def nested():
         assert group.node_tree["local"] == 42
     print("Nested compositor groups, overrides, renames, images and persistence passed")
 
+
+def group_limits():
+    """Accept eight levels and 32 children, reject an extra level or child."""
+    source = bpy.context.scene
+    target = bpy.data.scenes.new("Bounds")
+    root, output = create(source)
+    tree = root
+    for level in range(8):
+        node = nested_group(tree, "L/" + str(level))
+        tree.links.new(node.outputs[0], output.inputs[0])
+        tree = node.node_tree
+        output = tree.nodes["Exposure"]
+    deepest = tree
+    node.inputs["Stops"].default_value = 1.125
+    state = transfer(source, target)
+    assert len(state["layout"][0][-1]) == 8
+
+    def over_limit(parent):
+        extra = nested_group(parent, "Excess")
+        try:
+            compositor.capture(source)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Oversized compositor graph accepted")
+        parent.nodes.remove(extra)
+        assert compositor.capture(source) == compositor.capture(target)
+
+    over_limit(deepest)
+    for i in range(24):
+        nested_group(root, f"Branch {i:02}")
+    state = transfer(source, target)
+    assert len(state["layout"][0][-1]) == 32
+    over_limit(root)
+    node.inputs["Stops"].default_value = -0.75
+    transfer(source, target)
+    obj = first(target)
+    for level in range(8):
+        last = obj.nodes["L/" + str(level)]
+        obj = last.node_tree
+    assert last.inputs["Stops"].default_value == -0.75
+    print("Compositor 8 levels and 32 subgroups passed")
+
+
 def integration():
     from blend_together.scene import Scene
     source = bpy.context.scene
@@ -476,3 +520,5 @@ if __name__ == "__main__":
     integration()
     bpy.ops.wm.read_factory_settings(use_empty=False)
     nested()
+    bpy.ops.wm.read_factory_settings(use_empty=False)
+    group_limits()

@@ -4,11 +4,11 @@
 
 Sculpt one side of a model while another artist works on its surface, lights or camera. BlendTogether is a self-hosted Blender extension. It runs a small room server from Blender, shows who is working on which object and exchanges edits over a private network. The extension requires no account or external Python packages.
 
-**0.8.1 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.8 uses protocol 6. Use 0.8.1 on every client for dense topology merges. The standalone relay is unchanged from 0.8.0. Peers must use the same protocol and Blender major.minor.
+**0.8.2 is a public alpha. Start with disposable copies of the same saved project.** The room can replace matching data in memory. Keep backups outside the session. Review the [limits](#what-travels) before using it for production. Version 0.8 uses protocol 6. Use 0.8.2 on every client for nested compositor groups and concurrent mask creation. The standalone relay is unchanged from 0.8.0. Peers must use the same protocol and Blender major.minor.
 
 ## First session
 
-1. Download **blend_together-0.8.1.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.8.1). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
+1. Download **blend_together-0.8.2.zip** from [Releases](https://github.com/Wast1d/BlendTogether/releases/tag/v0.8.2). Leave it zipped. In Blender, open **Edit → Preferences → Get Extensions**, open the top-right menu, choose **Install from Disk** and enable BlendTogether.
 2. Enable **Allow Online Access** under **Preferences → System**. Use the same Blender major and minor version on every machine, for example 5.3.x. Open separate copies of the same .blend with matching assets and names. Start in Object Mode.
 3. In the 3D Viewport or Shader Editor, press **N → Together**. Set a display name. The host enters their own private VPN IPv4 or trusted LAN IPv4, selects **Host a room** and then **Copy invitation**. For two instances on one computer, leave 127.0.0.1. If prompted by your firewall, allow only the intended private network.
 4. Send the invitation privately. Guests choose **Paste invitation → Join room**. Joining can replace matching objects, geometry and materials. Local-only objects are left alone. Check the people list and any skipped items.
@@ -64,9 +64,9 @@ The default sampling interval is **0.04 s**. Change **Interval (s)** in the Toge
 | Grease Pencil | Polygonal strokes, erasing, layers, keyframes, thickness, opacity, vertex colors, stroke and fill styles, material slots | Annotations, curves, masks, layer groups, parenting, weights, custom attributes, shared drawings and brush or material texture files |
 | Lattices | Cage resolution, live control points, interpolation, outside mode, weights and mesh modifier targets | Shape keys, weighted multi-user cages and cages above 32,000 points |
 | Curves and text | Classic Bézier, poly and NURBS splines, handles, bevel, taper, formatted text and material slots after Edit Mode | Hair curves, surfaces, custom bevel profiles, multiple text boxes, shape keys and font file transfer |
-| Sculpt | Fixed-topology positions, masks, face sets, Dyntopo checkpoints and Multires displacements | Active Dyntopo BMesh, custom brushes, stroke history and external Multires storage |
+| Sculpt | Fixed-topology positions, simultaneous mask edits and disjoint face sets, Dyntopo checkpoints and Multires displacements | Active Dyntopo BMesh, custom brushes, stroke history and external Multires storage |
 | Shading | Built-in shader nodes, links, input values, ramps, curves, layouts, material slots, new and nested shader groups, flat interfaces, world and light node trees | Scripts, interface panels and custom nodes |
-| Compositing | Supported native nodes, links, frames, socket values, local render layers, still images and the Blender 5.3 effect stack | Nested, animated or shared graphs, File Output, scripts, custom nodes, interface panels, cross-scene inputs and render results |
+| Compositing | Supported native nodes, links, frames, socket values, local render layers, still images, single-user nested groups and the Blender 5.3 effect stack | Animated or shared graphs, File Output, scripts, custom nodes, interface panels, cross-scene inputs and render results |
 | Textures | Referenced still images, packed and generated images, painted pixels in 128 × 128 tiles | UDIM sets, sequences, movies, external file paths and multiview |
 | Rigging | Rest bones, parenting, poses, IK and common pose constraints, weight groups and Armature modifiers | Bone collections, rig scripts, arbitrary custom properties, mixed unsupported constraint stacks |
 | Animation | Active Action F-curves, including keyframes, interpolation and handles on supported object, bone, shape key, camera, light and shader properties | Drivers, NLA strips, modified or sampled curves, shared slots and exact playback timing |
@@ -78,6 +78,8 @@ The default sampling interval is **0.04 s**. Change **Interval (s)** in the Toge
 ## Working with detailed assets
 
 - **Curves and text** support up to 32,768 points, 1,024 splines or 8,192 characters. Install the same fonts on both machines. Modifier texture and collection references require matching local data. Use the same names for referenced objects.
+- **Sculpt masks** can be created on both clients at once on a fixed mesh. Clearing a mask and painting previously unmasked points can merge. Face sets created on separate regions stay distinct even if Blender allocated the same number on both machines. Coordinate remeshing and edits to the same region.
+- **Compositor groups** support eight levels of nesting, 32 subgroups per root and 512 nodes across the scene. Keep a single owner per group and use flat socket interfaces. The group data-block names stay local. Both clients must share textures to include still images inside these groups.
 - **Dyntopo** uses a private sculpt mesh while active. Use **Publish and exit Dyntopo** to flush the geometry, or disable Dyntopo yourself. Coordinate adaptive sculpting on a given object with the other artists.
 - **Multires** uses the finest evaluated surface and Blender's native reshape operation. Keep a single-user mesh with a standalone, internally stored Multires modifier. Artists can move the Edit Mode cage together while retaining displacement grids. A sculptor can send a finished surface change to an artist still editing the cage. Relative shape keys and groups can coexist with Multires. Up to 8 levels and 2 million evaluated vertices are permitted. Destructive level removal stays local.
 - **Animation and rigs** use a channel per curve and a single rest skeleton per armature. Use visible, single-user rigs, return to Object Mode for rest bone changes, and coordinate bone renames. Mesh shape keys support up to 512 keys and 8 million key points within the room size limit. Animated key layouts permit additions at the end. Removing unanimated keys makes a local recovery mesh named `BT Backup - …`. Undo stays local.
@@ -100,6 +102,6 @@ One server holds one room in memory. It accepts up to 32 connections and a seria
 
 The extension format targets Blender 4.2 and later. The [headless workflow](.github/workflows/compatibility.yml) checks the highest stable patch of every series from 4.2, including newly discovered series. It runs on pushes, pull requests, manual dispatch and Mondays at 05:37 UTC. A new release may need code changes. Check the latest run before upgrading. Keep everyone on one major.minor series per room.
 
-The [0.8.1 headless report in French](docs/verification-0.8.1-fr.md) covers the tested scenarios and limits. See [development and tests](docs/development.md) to build the ZIP, run a standalone relay or reproduce the two-client race.
+The [0.8.2 headless report in French](docs/verification-0.8.2-fr.md) covers the tested scenarios and limits. See [development and tests](docs/development.md) to build the ZIP, run a standalone relay or reproduce the two-client race.
 
 This is an independent implementation inspired by the collaboration problem explored by [Ubisoft Mixer](https://github.com/ubisoft/mixer). It does not use Mixer code or its protocol. Licensed under [GPL-3.0-or-later](LICENSE).
