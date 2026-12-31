@@ -8,7 +8,7 @@ import bpy
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from peer_race import p, barrier, start, race
 from blender_compositor import create, first, nested_group
-from blend_together import compositor, register, unregister
+from blend_together import compositor, register, textures, unregister
 
 
 def run():
@@ -83,6 +83,24 @@ def run():
     assert inner.node_tree.nodes["Grade"].inputs["Contrast"].default_value == 0.875
     assert first(scene).nodes["Grade"].inputs["Contrast"].default_value == 0.375
     assert compositor.capture(scene) == room.replica.server["compositor/Main"]
+    # Paint neighbouring pixels inside the same tile on both the root plate
+    # and a nested image. Each response can replace the original data-block.
+    def images():
+        tree = first(scene)
+        inner = tree.nodes["Finishing"].node_tree.nodes["Foreground"]
+        return tree.nodes["Plate"].image, inner.node_tree.nodes["Matte"].image
+
+    def paint():
+        for image in images():
+            image.pixels[4 if p.host else 9] = 1.0
+            image.update()
+            room.adapter.refresh.add("texture/" + image.name)
+
+    race("paint", paint)
+    for image in images():
+        assert image.pixels[4] == 1.0 and image.pixels[9] == 1.0
+        assert textures.capture(image) == room.replica.server["texture/" + image.name]
+    print(p.role, "Same-tile painting of plate and nested matte passed", flush=True)
     barrier("ok")
     print(p.role, "compositor initial join and simultaneous updates passed")
 

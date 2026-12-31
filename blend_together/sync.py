@@ -185,6 +185,12 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
                 return combined
         conflicts.add(topic)
         return remote
+    if topic.startswith("texture/") and geometry is not None:
+        from . import textures
+        result, collision = textures.merge_paint(base, local, remote)
+        if collision:
+            conflicts.add(topic)
+        return result
     merged = remote.copy()
     for key in local.keys() | base.keys():
         original = base.get(key, MISSING)

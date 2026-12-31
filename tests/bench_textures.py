@@ -8,7 +8,8 @@ import time
 import bpy
 import numpy as np
 
-root = Path(sys.argv[-1]).resolve() if "--" in sys.argv else Path(__file__).resolve().parents[1]
+args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+root = Path(args[0]).resolve() if args and args[0] != "--pressure" else Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
 from blend_together import textures
 
@@ -38,7 +39,38 @@ def measure(size):
     bpy.data.images.remove(source)
 
 
+def pressure():
+    """Alternate two noisy 4K images, larger together than the raw tile cache."""
+    size = 4096
+    images = []
+    for seed in range(2):
+        image = bpy.data.images.new("Noise", width=size, height=size, alpha=True)
+        pixels = np.random.default_rng(seed).random(len(image.pixels), dtype=np.float32)
+        image.pixels.foreach_set(pixels)
+        image.update()
+        del pixels
+        images.append(image)
+    snapshots = [textures.capture(image) for image in images]
+    samples = []
+    for i in range(10):
+        image = images[i % 2]
+        image.pixels[4 * i] = 1.0 - image.pixels[4 * i]
+        image.update()
+        previous = snapshots[i % 2]
+        start = time.perf_counter()
+        result = textures.capture(image, previous)
+        samples.append(round(1000 * (time.perf_counter() - start), 2))
+        assert [k for k in result if result[k] != previous[k]] == ["t:0:0"]
+        snapshots[i % 2] = result
+    print(root.name, "alternating 4K reads", statistics.median(samples), "ms", samples, flush=True)
+    for image in images:
+        bpy.data.images.remove(image)
+
+
 assert bpy.app.background and not bpy.data.filepath
-measure(2048)
-if textures.MAX_ENCODED >= 90 * 1024**2:
-    measure(4096)
+if "--pressure" in args:
+    pressure()
+else:
+    measure(2048)
+    if textures.MAX_ENCODED >= 90 * 1024**2:
+        measure(4096)

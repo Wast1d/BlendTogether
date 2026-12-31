@@ -22,7 +22,11 @@ _cache_size = 0
 _MARKER = "_blend_together_packed_pixels"
 
 
-def _pack(raw):
+def _compress(raw):
+    return b64encode(zlib.compress(raw, 1)).decode("ascii")
+
+
+def _pack(raw, previous=None):
     """Reuse unchanged compressed tiles. Only local pixels populate this cache."""
     global _cache_size
     # The dictionary verifies byte equality, even for equal hash values.
@@ -31,7 +35,16 @@ def _pack(raw):
     if encoded is not None:
         _cache.move_to_end(raw)
         return encoded
-    encoded = b64encode(zlib.compress(raw, 1)).decode("ascii")
+    # Several active textures can evict each other's tiles between scans.
+    # Compare against the bounded previous block before compressing again.
+    # Reuse requires exact equality, including bytes at partial tile edges.
+    if previous is not None:
+        try:
+            if _unpack(previous, len(raw)) == raw:
+                return previous
+        except ValueError:
+            pass  # A bad prior snapshot must not prevent a fresh local capture.
+    encoded = _compress(raw)
     cost = len(raw) + len(encoded) + 200
     if cost > _CACHE_BYTES:
         return encoded
@@ -84,6 +97,59 @@ def _validate_layout(layout):
     return w, h, floating, color, alpha
 
 
+def _merge_tile(encoded, count, floating):
+    """Treat the full RGBA pixel as a unit, including its alpha convention."""
+    dtype = np.dtype("<f4" if floating else "u1")
+    size = count * 4 * dtype.itemsize
+    base, local, remote = (np.frombuffer(_unpack(tile, size), dtype).reshape(count, 4)
+                           for tile in encoded)
+    if floating and not all(np.isfinite(tile).all() for tile in (base, local, remote)):
+        raise ValueError("Non-finite texture pixels")
+    # Keep the accepted pixel on overlap, but preserve other local brush
+    # marks in this tile. Mixing colour and alpha from two artists can
+    # produce a colour neither of them painted, especially with linear EXR.
+    local_only = (local != base).any(axis=1) & (local != remote).any(axis=1)
+    painted = (remote != base).any(axis=1)
+    conflict = bool((local_only & painted).any())
+    take = local_only & ~painted
+    if not take.any():
+        return encoded[2], conflict
+    result = remote.copy()
+    result[take] = local[take]
+    # Do not let untrusted wire data populate the local capture cache.
+    return _compress(result.tobytes()), conflict
+
+
+def merge_paint(base, local, remote):
+    """Merge matching image layouts, decoding only tiles both clients changed."""
+    w, h, floating, _, _ = _validate_layout(base.get("layout"))
+    layers = base, local, remote
+    count = 1 + ((w + TILE - 1) // TILE) * ((h + TILE - 1) // TILE)
+    if any(len(layer) != count or layer.get("layout") != base["layout"] for layer in layers):
+        raise ValueError("Incompatible paint layers")
+    result = {"layout": base["layout"]}
+    conflict = False
+    total = 0
+    for key, (ys, xs) in _tiles(w, h):
+        values = tuple(layer.get(key) for layer in layers)
+        original, ours, theirs = values
+        if not all(isinstance(value, str) for value in values):
+            raise ValueError("Missing or invalid texture tile")
+        if ours == original or ours == theirs:
+            output = theirs
+        elif theirs == original:
+            output = ours
+        else:
+            pixels = min(TILE, w - xs.start) * min(TILE, h - ys.start)
+            output, collision = _merge_tile(values, pixels, floating)
+            conflict |= collision
+        total += len(output)
+        if total > MAX_ENCODED:
+            return remote, True
+        result[key] = output
+    return result, conflict
+
+
 def _check_source(image):
     if (not image.is_editable or image.library or image.override_library
             or image.source not in ("FILE", "GENERATED")
@@ -122,6 +188,7 @@ def capture(image, previous=None):
     pixels = np.empty((h, w, 4), dtype="<f4")
     image.pixels.foreach_get(pixels.ravel())
     state = {"layout": layout}
+    prior = previous if previous and previous.get("layout") == layout else {}
     total = 0
     if not floating:
         np.multiply(pixels, 255, out=pixels)
@@ -131,7 +198,7 @@ def capture(image, previous=None):
         if not np.isfinite(tile).all():
             raise ValueError("Non-finite texture pixels")
         raw = tile.tobytes() if floating else tile.astype("u1").tobytes()
-        state[key] = _pack(raw)
+        state[key] = _pack(raw, prior.get(key))
         total += len(state[key])
         if total > MAX_ENCODED:
             raise ValueError("Texture exceeds 96 MiB encoded limit")
