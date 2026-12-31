@@ -266,11 +266,23 @@ def merge(final_mesh, local_mesh, remote_mesh, local_detail, remote_detail,
           faces, base_mesh=None, base_detail=None, *, face_maps=None):
     """Merge disjoint patches, returning None on an ambiguous or lossy transfer."""
     try:
-        for detail in (local_detail, remote_detail):
-            if (detail["topology"][1] != base_detail["topology"][1]
-                    or detail["name"] != base_detail["name"]
-                    or detail["settings"] != base_detail["settings"]):
-                return None
+        from .sync import merge_levels
+
+        level = base_detail["topology"][1]
+        if any(detail["topology"][1] != level or detail["name"] != base_detail["name"]
+               for detail in (local_detail, remote_detail)):
+            return None
+        # The three display levels are independent of the embedded grids.
+        # Evaluate at full resolution as usual, then stage the resolved
+        # settings with the cage. A settings-only peer can still take the
+        # fast path, retaining the structural donor's exact surface blocks.
+        settings, collision = merge_levels(level, base_detail["settings"],
+                                           local_detail["settings"], remote_detail["settings"])
+        if collision or settings is None:
+            return None
+        base_detail, local_detail, remote_detail = (
+            detail | {"settings": settings} for detail in (base_detail, local_detail, remote_detail)
+        )
         # A non-structural peer may only have moved points, weights, keys or
         # UVs. If the merged cage keeps the structural edit's exact index
         # order, retain its original frame and compressed surface verbatim.

@@ -165,6 +165,18 @@ def mixed(original, anchor, delete):
     assert reused == edited and reused["cage"] != result["p:0"]
     reverse = [(1, i) for _, i in faces]
     assert gridstructure.merge(result, peer, final, anchor, edited, reverse, base, anchor) == edited
+    # Moving an existing vertex or changing the display resolution must
+    # neither discard the extrusion nor reproject its displaced surface.
+    display = anchor | {"settings": anchor["settings"] | {"levels": 0}}
+    render = edited | {"settings": edited["settings"] | {"render_levels": 0}}
+    expected = render | {"settings": render["settings"] | {"levels": 0}}
+    assert gridstructure.merge(result, peer, final, display, render, reverse, base, anchor) == expected
+    assert gridstructure.merge(result, final, peer, render, display, faces, base, anchor) == expected
+    for changes in ({"levels": 2}, {"levels": True}, {"sculpt_levels": 3},
+                    {"quality": anchor["settings"]["quality"] + 1}):
+        other = edited | {"settings": edited["settings"] | changes}
+        assert gridstructure.merge(result, final, peer, other, display, faces, base, anchor) is None
+    assert anchor["settings"]["levels"] == 1 and edited["settings"]["levels"] == 1
     assert gridstructure.merge(result, final, peer, edited | {"p:0": "bad"},
                                anchor, faces, base, anchor) is None
     with sculpt.temporary(bpy.data.meshes.new("Moved cage")) as target:
@@ -206,6 +218,34 @@ def mixed(original, anchor, delete):
         assert np.max(abs(actual - points(edited))) > 0.02
 
 
+def levels_only(obj, mod):
+    """No allocation for display-only changes. Altered grids must still be staged."""
+    from unittest.mock import patch
+    from blend_together.scene import Scene
+
+    topic = "multires/" + obj.name
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    adapter = Scene(bpy.context.scene)
+    before = sculpt.capture(obj)
+    after = before | {"settings": before["settings"] | {"levels": 0, "render_levels": 1}}
+    with patch.object(editmultires, "_snapshot", wraps=editmultires._snapshot) as snapshot:
+        adapter.apply({topic: after}, {topic}, {topic: before})
+        assert not adapter.failures and not snapshot.called
+        assert mod.levels == 0 and mod.render_levels == 1
+        adapter.apply({topic: before}, {topic}, {topic: after})
+        assert not adapter.failures and not snapshot.called
+        for bad in ({"p:0": "bad"}, {"settings": before["settings"] | {"levels": True}}):
+            snapshot.reset_mock()
+            adapter.apply({topic: after | bad}, {topic}, {topic: before})
+            assert topic in adapter.failures and snapshot.called
+    assert obj.mode == "EDIT" and sculpt.capture(obj, before) == before
+    bpy.ops.object.mode_set(mode="OBJECT")
+    print("Display-only Multires changes skipped staging and malformed grids were rejected")
+
+
 def run():
     assert bpy.app.background and not bpy.data.filepath
     original = bpy.context.object
@@ -229,6 +269,7 @@ def run():
     smile.value = 0.375
     original.active_shape_key_index = 0
     original.vertex_groups.new(name="Weights").add([0], 0.375, "REPLACE")
+    levels_only(original, mod)
     results = [exercise(original, delete, anchor) for delete in (False, True)]
     with tempfile.TemporaryDirectory() as work:
         path = str(Path(work) / "structure.blend")

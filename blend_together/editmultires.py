@@ -124,11 +124,43 @@ def _commit(obj, bm, source, target):
         raise
 
 
-def apply(obj, state):
+def _display_only(mod, state, previous):
+    """Update view, render and sculpt levels without rebuilding identical grids."""
+    if (not previous or previous.keys() != state.keys()
+            or previous["settings"] == state["settings"]
+            or any(state[k] != previous[k] for k in state if k != "settings")
+            or mod.name != previous["name"]):
+        return False
+    from .sync import merge_levels
+
+    actual = {k: getattr(mod, k) for k in sculpt.OPTIONS + sculpt.LEVELS if hasattr(mod, k)}
+    if actual != previous["settings"]:
+        return False
+    settings, collision = merge_levels(mod.total_levels, actual, actual, state["settings"])
+    if collision or settings is None:
+        return False
+    try:
+        for k in sculpt.LEVELS:
+            if settings[k] != actual[k]:
+                setattr(mod, k, settings[k])
+        if any(getattr(mod, k) != settings[k] for k in sculpt.LEVELS):
+            raise ValueError("Incompatible Multires display levels")
+    except Exception:
+        for k in sculpt.LEVELS:
+            if getattr(mod, k) != actual[k]:
+                setattr(mod, k, actual[k])
+        raise
+    return True
+
+
+def apply(obj, state, previous=None):
     """Stage reshaping on a private proxy, then transfer just its grid changes."""
     if not state:
         raise ValueError("Multires removal requires Object Mode")
     bm, mod = _check(obj, state)
+    if _display_only(mod, state, previous):
+        bpy.context.view_layer.update()
+        return
     with _snapshot(obj, bm) as source, sculpt.temporary(source.copy()) as target:
         clone = sculpt._clone(target, mod)
         changed = sculpt._apply(target, state)

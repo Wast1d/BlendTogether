@@ -252,10 +252,10 @@ def _reshape_checked(obj, mod, positions):
     bpy.context.view_layer.update()
 
 
-def apply(obj, state):
+def apply(obj, state, previous=None):
     if obj.mode == "EDIT":
         from . import editmultires
-        editmultires.apply(obj, state)
+        editmultires.apply(obj, state, previous)
         return
     if obj.mode != "OBJECT" or bpy.context.mode != "OBJECT":
         raise ValueError("Return to Object Mode for Multires changes")

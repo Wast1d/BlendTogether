@@ -959,7 +959,7 @@ class Scene:
                                 else:
                                     rig.apply_skin(target, values)
                             elif phase == "multires":
-                                sculpt.apply(target, values)
+                                sculpt.apply(target, values, previous.get(topic))
                             elif values is not None:
                                 rig.apply(target, values)
                         continue

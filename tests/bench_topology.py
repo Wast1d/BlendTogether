@@ -91,6 +91,31 @@ def measure_capture(obj, detail):
           "median ms", round(median(times[1:]), 1), "samples", [round(n, 1) for n in times[1:]])
 
 
+def measure_levels(obj):
+    """Time applying an isolated display change through the scene adapter."""
+    from statistics import median
+    from blend_together.scene import Scene
+
+    topic = "multires/" + obj.name
+    bpy.ops.object.mode_set(mode="EDIT")
+    adapter = Scene(bpy.context.scene)
+    previous = sculpt.capture(obj)
+    times = []
+    for i in range(8):
+        settings = previous["settings"] | {"levels": i % 2}
+        current = previous | {"settings": settings}
+        assert previous != current
+        start = time.perf_counter()
+        adapter.apply({topic: current}, {topic}, {topic: previous})
+        times.append((time.perf_counter() - start) * 1000)
+        assert not adapter.failures and obj.mode == "EDIT"
+        assert sculpt.capture(obj, current) == current
+        previous = current
+    print("Display change", root.name, len(obj.data.vertices), "vertices ms",
+          round(median(times[1:]), 3), "samples", [round(n, 3) for n in times[1:]])
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+
 def run(cuts, detail):
     assert bpy.app.background and not bpy.data.filepath
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=cuts, y_subdivisions=cuts, size=6)
@@ -106,6 +131,9 @@ def run(cuts, detail):
     count = len(obj.data.vertices)
     smile.data[count // 2].co.z = 0.125
     obj.vertex_groups.new(name="Skin").add(list(range(count)), 0.375, "REPLACE")
+    if "--levels" in args:
+        assert detail
+        return measure_levels(obj)
     if "--capture" in args:
         return measure_capture(obj, detail)
     base = {KEY: mesh.capture(obj.data), SKIN: rig.capture_skin(obj)}

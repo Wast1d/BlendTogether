@@ -23,6 +23,7 @@ def run():
     coords[11, 2] += 0.125
     coords[35, 0] += 0.25
     sculpt.reshape(model, mod, coords)
+    mod.levels = mod.render_levels = mod.sculpt_levels = 2
     model.shape_key_add(name="Basis")
     smile = model.shape_key_add(name="Smile", from_mix=False)
     smile.data[1].co.x += 0.25
@@ -44,6 +45,10 @@ def run():
         bmesh.update_edit_mesh(data)
 
     def extrude():
+        if p.host:
+            mod.levels = 0
+        else:
+            mod.render_levels = 1
         select_end()
         assert bpy.ops.mesh.extrude_region_move(
             TRANSFORM_OT_translate={"value": (0, 0, sign)}) == {"FINISHED"}
@@ -63,6 +68,10 @@ def run():
         bmesh.update_edit_mesh(data, destructive=True)
 
     def remove():
+        if p.host:
+            mod.sculpt_levels = 1
+        else:
+            mod.levels = 2
         select_end()
         assert bpy.ops.mesh.delete(type="ONLY_FACE") == {"FINISHED"}
 
@@ -106,11 +115,14 @@ def run():
 
     race("extrude", extrude)
     check(14)
+    assert (mod.levels, mod.render_levels, mod.sculpt_levels) == (0, 1, 2)
     race("protected-layers", add_layer)
     verify_layers()
     print(p.role, "Protected UV, colors, seams and sculpt masks passed", flush=True)
     race("delete", remove)
     check(12)
+    assert (mod.levels, mod.render_levels, mod.sculpt_levels) == (2, 1, 1)
+    print(p.role, "Independent Multires display levels survived both topology races", flush=True)
     barrier("live")
     bpy.ops.object.mode_set(mode="OBJECT")
     state = room.replica.server
