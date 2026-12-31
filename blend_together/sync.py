@@ -329,29 +329,46 @@ class Replica:
             if not key.startswith("mesh/") or key in result:
                 continue
             versions = tuple(s.get(key) for s in snapshots)
-            if (not all(versions) or
-                    versions[0].get("topology") == versions[1].get("topology") == versions[2].get("topology")):
+            if (not all(versions[1:]) or (versions[0] and
+                    versions[0].get("topology") == versions[1].get("topology") == versions[2].get("topology"))):
                 continue
             owners = [{k[7:] for k, v in state.items() if k.startswith("object/") and
                        v.get("kind") == "MESH" and v.get("data") == key[5:]} for state in snapshots]
+            # Both peers can rename the same mesh to the same new name. The
+            # mesh topic then has no base, but its owner-based weights and
+            # grids still do. Recover the ancestor only for a unique owner
+            # whose old mesh disappeared from both branches.
+            origin = key
+            if not versions[0] and len(owners[1]) == 1 and owners[1] == owners[2]:
+                obj = "object/" + next(iter(owners[1]))
+                old = before.get(obj, {})
+                if old.get("kind") == "MESH" and old.get("data"):
+                    prior = "mesh/" + old["data"]
+                    if (prior in before and prior not in local and prior not in remote and
+                            not any(k != obj and k.startswith("object/") and v.get("kind") == "MESH"
+                                    and v.get("data") == old["data"] for k, v in before.items())):
+                        origin = prior
+                        owners[0] = owners[1]
             names = set.union(*owners)
             topics = {key}
             for owner in names:
                 for kind in ("skin/", "multires/"):
                     if any(kind + owner in s for s in snapshots):
                         topics.add(kind + owner)
-            if ((len(topics) == 1 and not any(v.get("shape_layout") for v in versions))
+            if ((len(topics) == 1 and not any(v and v.get("shape_layout") for v in versions))
                     or topics.isdisjoint(affected)):
                 continue
             bundles = [{k: s[k] for k in topics if k in s} for s in snapshots]
             base, ours, theirs = bundles
+            if origin != key:
+                base[key] = before[origin]
             if ours == base or ours == theirs:
                 final = theirs
             elif theirs == base:
                 final = ours
             else:
                 final = None
-                if (self.geometry is not None and owners[0] == owners[1] == owners[2]
+                if (key in base and self.geometry is not None and owners[0] == owners[1] == owners[2]
                         and len(names) <= 1):
                     from . import topobundle
                     final = topobundle.merge(key, bundles)

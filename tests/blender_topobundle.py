@@ -3,7 +3,7 @@
 
 from pathlib import Path
 import sys
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import bmesh
 import bpy
@@ -102,6 +102,7 @@ def run():
     assert dict(rig._PAIR.iter_unpack(raw))[0] == 0.75
     rebase(base, left, painted, final)
     rebase(base, painted, left, final)
+    same_name_race(base, left, painted, final)
     print("Bundled topology, non-Basis keys, weight-only races, resume and conflict recovery passed")
 
 
@@ -122,6 +123,54 @@ def rename_race(base, left):
             replica.receive(dict(type="retry", revision=2, seq=patch["seq"]))
         assert replica.wanted == target and replica.outgoing() is None
         assert KEY in replica.conflicts and replica.recovery[KEY] == left[KEY]
+
+
+def same_name_race(base, extruded, painted, merged):
+    """The owner is stable when both artists rename the mesh to the same name."""
+    initial = {**base, **OWNER}
+    moved = "mesh/Creature"
+
+    def rename(state):
+        return {"object/Cube": {"kind": "MESH", "data": "Creature"},
+                moved: state[KEY], SKIN: state[SKIN]}
+
+    _, overlap = branch(1, amount=2)
+    for before, local, remote, expected, conflict in (
+            (initial, extruded, base, extruded, False),
+            (initial, base, extruded, extruded, False),
+            (initial, extruded, painted, merged, False),
+            (initial, painted, extruded, merged, False),
+            (initial, overlap, extruded, extruded, True),
+            # Two independent creations have no ancestor. Keep the winning
+            # geometry and weights together, retaining a local recovery copy.
+            ({}, extruded, base, base, True)):
+        ours, theirs = rename(local), rename(remote)
+        for resume in (False, True):
+            replica = sync.Replica(dict(client="A", revision=1, state=before), mesh)
+            replica.observe(before, ours)
+            request = replica.outgoing()
+            if resume:
+                replica.resume(dict(client="A2", revision=2, state=theirs))
+            else:
+                peer = sync.Replica(dict(client="B", revision=1, state=before), mesh)
+                peer.observe(before, theirs)
+                replica.receive(dict(peer.outgoing(), client="B", revision=2))
+                replica.receive(dict(type="retry", revision=2, seq=request["seq"]))
+            assert replica.wanted == rename(expected)
+            assert replica.wanted[SKIN]["layout"] == topobundle._identity(replica.wanted[moved])
+            assert (moved in replica.conflicts) == conflict
+            if conflict:
+                assert replica.recovery[moved] == local[KEY] and replica.recovery[SKIN] == local[SKIN]
+            else:
+                assert not replica.recovery
+            retry = replica.outgoing()
+            if retry:
+                receiver = sync.Replica(dict(client="B", revision=2, state=theirs), mesh)
+                receiver.receive(dict(retry, client=replica.client, revision=3))
+                assert receiver.server == replica.wanted
+            else:
+                assert replica.wanted == theirs
+    print("Matching mesh renames, weight races and recovery passed after retries and reconnects")
 
 
 def animated_owner():
@@ -159,7 +208,7 @@ def recovery_grids():
     print("Recoverable displaced Multires surface passed")
 
 
-def delayed_weight(new_group=False):
+def delayed_weight(new_group=False, rename=False):
     """A weight-only packet may arrive mid-extrusion, before the cage is sampled."""
     from blend_together.session import Session
     obj = bpy.context.object
@@ -193,6 +242,34 @@ def delayed_weight(new_group=False):
             TRANSFORM_OT_translate={"value": (0, 0, 1)}) == {"FINISHED"}
         room.process([msg], 1.0, dragging=True)
         assert set(room.deferred) == {SKIN}
+        if rename:
+            from blend_together import live
+            # Confirm the transform and rename the data before the next
+            # capture. Retrying a failed backup must keep the original owner.
+            bpy.ops.object.mode_set(mode="OBJECT")
+            obj.data.name = "Moved"
+            original = obj.data
+            local = mesh.capture(original), rig.capture_skin(obj)
+            assert len(original.vertices) == 12
+            with patch.object(live, "backup", side_effect=ValueError("Busy recovery")) as backup:
+                room.process([], 1.1)
+                room.process([], 1.2)
+                assert backup.call_count == 1
+                assert obj.data == original and (mesh.capture(obj.data), rig.capture_skin(obj)) == local
+                assert {"object/Cube", "mesh/Moved", KEY, SKIN} <= room.deferred.keys()
+                assert not replica.submitted and not room.adapter.recoveries
+            room.process([], 5.0)
+            assert not room.deferred and not room.adapter.failures and not replica.submitted
+            assert obj.data.name == "Cube" and rig.capture_skin(obj) == weights
+            assert len(obj.data.vertices) == 8 and list(room.adapter.recoveries) == ["mesh/Moved"]
+            saved = bpy.data.meshes[room.adapter.recoveries["mesh/Moved"]]
+            proxy = bpy.data.objects.new("Check recovery", saved)
+            try:
+                assert (mesh.capture(saved), rig.capture_skin(proxy)) == local
+            finally:
+                bpy.data.objects.remove(proxy, do_unlink=False)
+            print("Deferred weight with a renamed mesh and recovery retry passed")
+            return
         room.adapter.dirty.add(obj.data.name)
         room.process([], 1.1, force=False)
         if new_group:
@@ -220,6 +297,8 @@ bpy.ops.wm.read_factory_settings(use_empty=False)
 delayed_weight()
 bpy.ops.wm.read_factory_settings(use_empty=False)
 delayed_weight(True)
+bpy.ops.wm.read_factory_settings(use_empty=False)
+delayed_weight(rename=True)
 bpy.ops.wm.read_factory_settings(use_empty=False)
 animated_owner()
 bpy.ops.wm.read_factory_settings(use_empty=False)

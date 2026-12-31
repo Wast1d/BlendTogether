@@ -153,10 +153,14 @@ class Session:
 
     def cages(self, keys, current):
         """Keep topology-dependent topics together across pauses and failures."""
-        if not any(k.startswith(("skin/", "multires/")) or k.startswith("mesh/") and (
-                (self.deferred.get(k) or self.observed.get(k, {})).get("topology") !=
-                current.get(k, {}).get("topology") or current.get(k, {}).get("topology") !=
-                self.replica.wanted.get(k, {}).get("topology")) for k in keys):
+        def changed(key, field):
+            before = self.deferred.get(key, self.observed.get(key))
+            return before is not None and any(s.get(key, {}).get(field) != before.get(field)
+                                              for s in (current, self.replica.wanted))
+
+        if not any(k.startswith(("skin/", "multires/")) or
+                   k.startswith("mesh/") and changed(k, "topology") or
+                   k.startswith("object/") and changed(k, "data") for k in keys):
             return {}
         states = self.observed, current, self.replica.wanted
         result = {}
@@ -167,11 +171,20 @@ class Session:
                 mesh_key = "mesh/" + fields["data"]
                 owner = topic[7:]
                 related = {mesh_key, "skin/" + owner, "multires/" + owner}
-                if related.isdisjoint(keys):
+                if topic not in keys and related.isdisjoint(keys):
                     continue
-                before = self.deferred.get(mesh_key, self.observed.get(mesh_key))
-                if not before or all(s.get(mesh_key, {}).get("topology") == before.get("topology")
-                                     for s in (current, self.replica.wanted)):
+                # The artist can rename the mesh while a weight-only packet
+                # waits for a transform to finish. Reconcile both data names
+                # and the binding before observe() can publish either half.
+                if changed(topic, "data"):
+                    prior = self.deferred.get(topic, self.observed.get(topic))
+                    if prior.get("kind") == "MESH":
+                        mesh_key = "mesh/" + prior["data"]
+                        related.add(topic)
+                        for item in (prior, *(s.get(topic, {}) for s in states)):
+                            if item.get("kind") == "MESH":
+                                related.update(("mesh/" + item["data"], "slots/" + item["data"]))
+                elif not changed(mesh_key, "topology"):
                     continue
                 result.setdefault(mesh_key, set()).update(
                     k for k in related if k in self.deferred or any(k in s for s in states))
@@ -347,6 +360,8 @@ class Session:
         # session. A recovery data-block stays out of all scene collections.
         recovery = self.replica.recovery
         for key in touched & recovery.keys():
+            if key not in touched or key not in recovery:
+                continue  # An earlier member of this bundle was handled.
             if key.startswith(("skin/", "multires/")):
                 owner = key.partition("/")[2]
                 name = self.observed.get("object/" + owner, {}).get("data")
@@ -368,7 +383,14 @@ class Session:
                 except scene.APPLY_ERRORS as exc:
                     self.adapter.failures["recovery/" + topic] = str(exc)
                     self.failed_cages[topic] = (bpy.context.mode, now + 3)
-                    for k in {topic, skin, detail} & touched:
+                    # A rename may also be about to rebind the owner to a
+                    # different mesh. Preserve its current data until a full
+                    # recovery copy has actually been made.
+                    blocked = {topic, skin, detail}
+                    for group in self.cages(touched, self.observed).values():
+                        if not blocked.isdisjoint(group):
+                            blocked.update(group)
+                    for k in blocked & touched:
                         self.deferred.setdefault(k, self.observed.get(k))
                         touched.remove(k)
                     continue
