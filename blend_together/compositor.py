@@ -163,11 +163,42 @@ def _set_effect(effect, flags):
             raise ValueError("Incompatible compositor effect value")
 
 
+def _animated_effects(scene):
+    # Blender 5.3 keys effect overrides on the Scene, outside the node tree.
+    # Detaching an effect would leave these curves with unresolved paths.
+    data = scene.animation_data
+    if not data or not hasattr(scene, "compositor_effects"):
+        return False
+
+    def targets_effect(curves):
+        return any(f.data_path.startswith("compositor_effects[") for f in curves)
+
+    if targets_effect(data.drivers):
+        return True
+    owners = [data]
+    strips = [s for track in data.nla_tracks for s in track.strips]
+    while strips:
+        strip = strips.pop()
+        strips.extend(strip.strips)
+        owners.append(strip)
+    for owner in owners:
+        if not owner.action:
+            continue
+        for layer in owner.action.layers:
+            for strip in layer.strips:
+                for bag in getattr(strip, "channelbags", ()):
+                    if bag.slot_handle == owner.action_slot_handle and targets_effect(bag.fcurves):
+                        return True
+    return False
+
+
 def capture(scene):
     """Return None only for an absent compositor. Never publish a partial graph."""
     graphs = _graphs(scene)
     if not graphs:
         return None
+    if _animated_effects(scene):
+        raise ValueError("Animated compositor effects are local")
     state = {"layout": [], "render": scene.render.use_compositing}
     for i, (effect, tree) in enumerate(graphs):
         layout, fields = _snapshot(tree, scene)
@@ -319,7 +350,43 @@ def _build(tree, scene, layout, fields):
         raise ValueError("Incompatible compositor node, setting or link")
 
 
-def _install(scene, state, graphs):
+def _replace_stack(scene, graphs, pending):
+    """Keep local group IDs for surviving effects across stack edits.
+
+    The collection has no move method. Prepare the assignments before clearing
+    the slots. Reuse only attached trees with matching content. Never look up
+    an unrelated group by name or remove a detached local data-block.
+    """
+    stack = scene.compositor_effects
+    existing = {effect.name: (effect, tree) for effect, tree in graphs}
+    new_names = {row[1] for row in pending}
+    retained = {}
+    for i, (_, name, layout, fields, _) in enumerate(pending):
+        previous = existing.get(name)
+        if previous is None and i < len(graphs) and graphs[i][0].name not in new_names:
+            previous = graphs[i]  # Same position, inside a rename plus insertion.
+        if previous and _snapshot(previous[1], scene) == (layout, fields):
+            effect, tree = previous
+            retained[name] = (tree, effect.is_active, effect.show_expanded, effect.show_node_group_selector)
+    stack.clear()
+    active = None
+    for tree, name, _, _, flags in pending:
+        effect = stack.new(name)
+        if name in retained:
+            tree, was_active, expanded, selector = retained[name]
+            effect.show_expanded = expanded
+            effect.show_node_group_selector = selector
+            if was_active:
+                active = effect
+        else:
+            tree.name = "Compositor"
+        effect.node_group = tree
+        _set_effect(effect, flags)
+    if active:
+        stack.active = active
+
+
+def _install(scene, state, graphs, renames):
     """Check all trees on disposable data before editing anything visible."""
     parts = _validate(scene, state)
     legacy = hasattr(scene, "node_tree")
@@ -353,26 +420,24 @@ def _install(scene, state, graphs):
                 _set_effect(effect, flags)
         if probe and not legacy:
             probe.compositor_effects.clear()
-        same = [e.name if e else "" for e, _ in graphs] == [row[0] for row in state["layout"]]
         if legacy:
             scene.use_nodes = True
             graphs = [(None, scene.node_tree)]
-            same = True
-        elif not same and hasattr(scene, "compositor_effects"):
-            scene.compositor_effects.clear()
-        for i, (tree, name, layout, fields, flags) in enumerate(pending):
-            if same:
+        names = [e.name if e else "" for e, _ in graphs]
+        if renames or names == [row[0] for row in state["layout"]]:
+            for i, (_, _, layout, fields, flags) in enumerate(pending):
                 effect, current = graphs[i]
                 _build(current, scene, layout, fields)
-            else:
-                tree.name = "Compositor"
-                if name:
-                    effect = scene.compositor_effects.new(name)
-                    effect.node_group = tree
-                else:
-                    scene.compositing_node_group = tree
-            if flags:
-                _set_effect(effect, flags)
+                if flags:
+                    _set_effect(effect, flags)
+            for effect, _, _, name in renames or ():
+                effect.name = name
+        elif hasattr(scene, "compositor_effects"):
+            _replace_stack(scene, graphs, pending)
+        else:
+            tree = pending[0][0]
+            tree.name = "Compositor"
+            scene.compositing_node_group = tree
         scene.render.use_compositing = state["render"]
     finally:
         if probe:
@@ -383,22 +448,50 @@ def _install(scene, state, graphs):
                     bpy.data.node_groups.remove(tree)
 
 
-def _edit_values(graphs, before, state):
-    """Keep live drags cheap. Only edit known numeric RNA fields in place.
+def _renames(graphs, before, state):
+    """Return reversible slot renames, or None for a structural change.
+
+    A permutation can look like several renames if the effects have identical
+    layouts. Resolve those by name during the checked structural update.
+    """
+    if not before or not isinstance(state, dict):
+        return None
+    old, new = before["layout"], state.get("layout")
+    if old == new:
+        return []
+    if not graphs[0][0] or not isinstance(new, list) or len(old) != len(new):
+        return None
+    taken = {row[0] for row in old}
+    changes = []
+    for (effect, _), source, target in zip(graphs, old, new):
+        if not isinstance(target, list) or source[1:] != target[1:]:
+            return None
+        name = target[0]
+        if source[0] != name:
+            if not name or not nodegroups._text(name, 63) or name in taken:
+                return None
+            taken.add(name)
+            changes.append((effect, "name", source[0], name))
+    return changes
+
+
+def _edit_values(scene, graphs, before, state, renames):
+    """Apply non-structural changes directly to known RNA fields.
 
     All targets are resolved from a complete local snapshot before the
     first write. Restore the original values if Blender clamps any update.
     """
-    if not before or not isinstance(state, dict) or before.keys() != state.keys():
+    if renames is None or before.keys() != state.keys():
         return False
     changes = []
     for key, old in before.items():
         value = state[key]
-        if old == value:
+        if key == "layout" or old == value:
             continue
         index, _, field = key.partition("/")
         suffix = nodegroups._suffix(field)
-        if suffix not in ("/location", "/width") and not suffix.startswith(("/i/", "/o/")):
+        if (key != "render" and field not in ("preview", "render") and not field.startswith("input/")
+                and suffix not in ("/location", "/width") and not suffix.startswith(("/i/", "/o/"))):
             return False
         if isinstance(old, str):
             return False  # Menu changes can replace other sockets.
@@ -407,14 +500,23 @@ def _edit_values(graphs, before, state):
         if isinstance(old, list) and (len(value) != len(old)
                 or any(type(a) is not type(b) for a, b in zip(old, value))):
             raise ValueError("Invalid compositor vector")
-        name = field.partition(":")[2][:-len(suffix)]
-        node = graphs[int(index)][1].nodes[name]
-        if suffix in ("/location", "/width"):
-            owner, attr = node, suffix[1:]
+        if key == "render":
+            owner, attr = scene.render, "use_compositing"
+        elif field in ("preview", "render"):
+            owner, attr = graphs[int(index)][0], "enable_for_" + field
+        elif field.startswith("input/"):
+            owner = next(entry for k, entry in _effect_inputs(graphs[int(index)][0]) if k == field)
+            attr = "value"
         else:
-            owner = next(s for k, s in _controls(node) if k == suffix[1:])
-            attr = "default_value"
+            name = field.partition(":")[2][:-len(suffix)]
+            node = graphs[int(index)][1].nodes[name]
+            if suffix in ("/location", "/width"):
+                owner, attr = node, suffix[1:]
+            else:
+                owner = next(s for k, s in _controls(node) if k == suffix[1:])
+                attr = "default_value"
         changes.append((owner, attr, old, value))
+    changes.extend(renames)
     try:
         for owner, attr, old, value in changes:
             setattr(owner, attr, value)
@@ -443,10 +545,14 @@ def apply(scene, values):
         else:
             scene.use_nodes = False
         return
-    if not graphs and getattr(scene, "node_tree", None):
-        _snapshot(scene.node_tree, scene)
+    if not graphs:
+        if _animated_effects(scene):
+            raise ValueError("Unresolved compositor animation on the scene")
+        if getattr(scene, "node_tree", None):
+            _snapshot(scene.node_tree, scene)
     try:
-        if not _edit_values(graphs, before, values):
-            _install(scene, values, graphs)
+        renames = _renames(graphs, before, values)
+        if not _edit_values(scene, graphs, before, values, renames):
+            _install(scene, values, graphs, renames)
     except nodegroups._ERRORS as exc:
         raise ValueError(f"Cannot apply compositor: {exc}") from exc

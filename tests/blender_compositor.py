@@ -77,6 +77,38 @@ def native_defaults(source, target):
     if hasattr(source, "compositor_effects"):
         getattr(effect.properties.inputs, extra.identifier).value = 0.125
         transfer(source, target)
+        # A local scene can animate unrelated properties without blocking the
+        # compositor. Effect overrides are on the scene's action in 5.3.
+        target["unrelated"] = 1.0
+        target.keyframe_insert('["unrelated"]', frame=1)
+        assert compositor.capture(target) == compositor.capture(source)
+        slot = target.compositor_effects[0]
+        socket = first(target).interface.items_tree[-1]
+        control = getattr(slot.properties.inputs, socket.identifier)
+        control.keyframe_insert("value", frame=1)
+
+        def protected(request):
+            try:
+                compositor.apply(target, request)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Overwrote a locally animated compositor effect")
+            assert slot == target.compositor_effects[0] and control.value == 0.125
+
+        protected(None)
+        protected(compositor.capture(source))
+        data = target.animation_data
+        action = data.action
+        data.action = None
+        data.nla_tracks.new().strips.new("Local animation", 1, action)
+        protected(None)
+        target.animation_data_clear()
+        control.driver_add("value")
+        protected(None)
+        target.compositor_effects.clear()
+        reject(target, compositor.capture(source))
+        target.animation_data_clear()
     compositor.apply(source, None)
     compositor.apply(target, None)
 
@@ -107,6 +139,43 @@ def image_transfer(source, target, node):
     assert textures.capture(first(target).nodes[node.name].image) == changed
     assert compositor.capture(target) == graph
     node.image = received
+
+
+def effect_edits(source, target):
+    """Names are effect labels, never an instruction to replace a local group."""
+    local = target.compositor_effects[0]
+    original = local.node_group
+    pointer = local.as_pointer()
+    original["project_note"] = "local"
+    local.show_expanded = False
+    unrelated = bpy.data.node_groups.new("Pass 19", "CompositorNodeTree")
+    unrelated.nodes.new("CompositorNodeRGB")
+    groups = len(bpy.data.node_groups)
+    for i in range(20):
+        source.compositor_effects[0].name = f"Pass {i}"
+        source.compositor_effects[0].enable_for_preview = bool(i % 2)
+        if i == 9:
+            # A simultaneous label change takes the full compatibility path.
+            first(source).nodes["Render"].label = "Revised lights"
+        transfer(source, target)
+        assert len(bpy.data.node_groups) == groups
+        assert target.compositor_effects[0].as_pointer() == pointer
+        assert first(target) == original and original["project_note"] == "local"
+        assert not local.show_expanded
+    assert bpy.data.node_groups.get("Pass 19") == unrelated and len(unrelated.nodes) == 1
+    assert unrelated.users == 0
+    invalid = wire(compositor.capture(target))
+    invalid["layout"][0][0] = "x" * 64
+    reject(target, invalid)
+    assert first(target) == original
+
+
+def reordered(state):
+    result = {"layout": state["layout"][::-1], "render": state["render"]}
+    for key, value in state.items():
+        if key.startswith(("0/", "1/")):
+            result[str(1 - int(key[0])) + key[1:]] = value
+    return result
 
 
 def integration():
@@ -249,18 +318,33 @@ def run():
     assert compositor.capture(target) == state
 
     if hasattr(source, "compositor_effects"):
+        effect_edits(source, target)
         second, final = create(source, "Bloom")
         rgb = second.nodes.new("CompositorNodeRGB")
         rgb.outputs[0].default_value = (1, 0, 0, 1)
         second.links.new(rgb.outputs[0], final.inputs[0])
         source.compositor_effects[0].enable_for_render = False
         source.compositor_effects[1].enable_for_preview = False
-        transfer(source, target)
+        stacked = transfer(source, target)
         assert len(target.compositor_effects) == 2
         assert not target.compositor_effects[1].enable_for_preview
+        assert first(target) == other and not target.compositor_effects[0].show_expanded
+        assert target.compositor_effects.active.node_group == other
+        bloom = target.compositor_effects[1].node_group
+        groups = len(bpy.data.node_groups)
+        swapped = reordered(stacked)
+        compositor.apply(target, swapped)
+        assert compositor.capture(target) == swapped
+        assert first(target) == bloom and target.compositor_effects.active.node_group == other
+        assert len(bpy.data.node_groups) == groups
+        conflict = wire(swapped)
+        conflict["layout"][1][0] = conflict["layout"][0][0]
+        reject(target, conflict)
         source.compositor_effects.remove(source.compositor_effects[0])
         transfer(source, target)
         assert len(target.compositor_effects) == 1
+        assert first(target) == bloom and len(bpy.data.node_groups) == groups
+        assert other["project_note"] == "local"  # Detached safely, never purged.
     compositor.apply(target, None)
     assert compositor.capture(target) is None
     assert compositor.images(target) == {}
