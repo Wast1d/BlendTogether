@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "blend_together"
-version = "0.8.2"
+version = "0.8.3"
 name = "BlendTogether"
 tagline = "Share views and edit drawings, shaders and 3D scenes together"
 maintainer = "Wast1d"
