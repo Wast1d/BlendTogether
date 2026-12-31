@@ -194,6 +194,29 @@ def merge_drawing(base, local, remote, conflicts, topic):
     return {**remote, "strokes": result}
 
 
+def merge_levels(total, before, left, right):
+    """Reconcile display levels only. Other options can change the surface."""
+    keys = ("levels", "render_levels", "sculpt_levels")
+    settings = (before, left, right)
+    if (type(total) is not int or total < 0
+            or not all(isinstance(s, dict) for s in settings)
+            or not before.keys() == left.keys() == right.keys()
+            or any(not before[k] == left[k] == right[k] for k in before if k not in keys)
+            or any(type(s.get(k)) is not int or not 0 <= s[k] <= total
+                   for s in settings for k in keys)):
+        return None, True
+    result = right.copy()
+    collision = False
+    for key in keys:
+        if left[key] == before[key] or left[key] == right[key]:
+            continue
+        if right[key] != before[key]:
+            collision = True
+        else:
+            result[key] = left[key]
+    return result, collision
+
+
 def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=True):
     if local == base or local == remote:
         return remote
@@ -239,6 +262,15 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
         if ours == original or ours == theirs:
             continue
         if original != theirs:
+            if topic.startswith("multires/") and key == "settings":
+                layout = base.get("topology")
+                total = layout[1] if isinstance(layout, list) and len(layout) == 3 else None
+                levels, collision = merge_levels(total, original, ours, theirs)
+                if collision:
+                    conflicts.add(topic)
+                if levels is not None:
+                    merged[key] = levels
+                continue
             lattice_point = topic.startswith("lattice/") and key.startswith("p:")
             object_vector = (topic.startswith("object/") and key in ("location", "scale")
                              and all(base.get(k) == local.get(k) == remote.get(k)

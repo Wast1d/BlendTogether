@@ -104,25 +104,31 @@ def run():
     bpy.ops.object.select_all(action="DESELECT")
     detail.select_set(True)
     topic = "multires/" + detail.name
+    initial_x = detail.data.vertices[1].co.x
     if not p.host:
         cage = edit(detail)
     else:
         room.process([], time.monotonic())
+
+    original = room.replica.server[topic]
 
     def sculpt_and_move():
         if p.host:
             coords = sculpt._coords(detail)
             coords[35, 0] += 0.25
             sculpt.reshape(detail, mod, coords)
-            room.adapter.refresh.add(topic)
+            mod.render_levels = 1
         else:
             cage.verts[1].co.x += 0.125
             bmesh.update_edit_mesh(detail.data, destructive=False)
+            mod.levels = 0
 
     race("grids", sculpt_and_move)
     if not p.host:
         assert detail.mode == "EDIT"
     state = room.replica.server[topic]
+    assert mod.levels == 0 and mod.render_levels == 1
+    assert state["p:0"] != original["p:0"] and state["cage"] == original["cage"]
     assert sculpt.capture(detail, state) == state
     if p.host:
         cage = edit(detail)
@@ -133,9 +139,18 @@ def run():
     def move_both():
         cage.verts[2 if p.host else 3].co.y = 1.25 if p.host else 1.5
         bmesh.update_edit_mesh(detail.data, destructive=False)
+        if p.host:
+            mod.levels = 2
+        else:
+            mod.sculpt_levels = 1
 
     race("cage", move_both)
+    assert (mod.levels, mod.render_levels, mod.sculpt_levels) == (2, 1, 1)
+    final = room.replica.server[topic]
+    assert final == state | {"settings": final["settings"]}
+    state = final
     assert detail.mode == "EDIT" and cage.verts[2].co.y == 1.25 and cage.verts[3].co.y == 1.5
+    assert cage.verts[1].co.x == initial_x + 0.125
     assert cage.verts[1][cage.verts.layers.deform.active][0] == 0.25
     assert editmesh.capture(detail.data) == room.replica.server["mesh/" + detail.data.name]
     assert sculpt.capture(detail, state) == state
@@ -147,6 +162,7 @@ def run():
     barrier("surface")
     assert np.allclose(evaluated, np.load(p.folder / (p.other + ".npy")), atol=2e-6)
     barrier("ok")
+    print(p.role, "Concurrent Multires viewport, sculpt and render levels passed", flush=True)
     print(p.role, "live keys, weights, Multires sculpt and concurrent cage changes passed", flush=True)
 
 

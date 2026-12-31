@@ -10,11 +10,35 @@ import bpy
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from blend_together import editmultires, mesh, sculpt
+from blend_together import editmultires, mesh, sculpt, sync
 
 
 def unchanged(a, b):
     assert a == b, [k for k in a.keys() | b.keys() if a.get(k) != b.get(k)]
+
+
+def check_level_conflicts(base):
+    topic = "multires/Cube"
+    settings = base["settings"].copy()
+    local = base | {"settings": settings | {"levels": 2, "render_levels": 0}}
+    remote = base | {"settings": settings | {"levels": 3, "sculpt_levels": 1}}
+    for left, right, accepted in ((local, remote, 3), (remote, local, 2)):
+        conflicts = set()
+        result = sync.merge(topic, base, left, right, conflicts, mesh)
+        assert conflicts == {topic}
+        expected = settings | {"levels": accepted, "render_levels": 0, "sculpt_levels": 1}
+        assert result == base | {"settings": expected}
+    assert local["settings"]["sculpt_levels"] == settings["sculpt_levels"]
+    assert remote["settings"]["render_levels"] == settings["render_levels"]
+    # Never carry malformed levels or a change to the evaluation rules
+    # into the other user's settings.
+    for patch in ({"levels": -1}, {"levels": 4}, {"levels": True},
+                  {"quality": settings["quality"] % 10 + 1}):
+        bad = local | {"settings": local["settings"] | patch}
+        conflicts = set()
+        assert sync.merge(topic, base, bad, remote, conflicts, mesh) == remote
+        assert conflicts == {topic}
+    assert settings == base["settings"] and settings["levels"] == 1
 
 
 def run():
@@ -31,6 +55,7 @@ def run():
     sculpt.reshape(obj, mod, surface)
     mod.levels = 1
     base = sculpt.capture(obj)
+    check_level_conflicts(base)
     from unittest.mock import patch
     with patch.object(sculpt, "_coords", wraps=sculpt._coords) as read_surface:
         assert sculpt._apply(target, base, verify=True)
