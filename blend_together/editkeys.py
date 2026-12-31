@@ -21,9 +21,6 @@ def _context(data, bm):
     shapes._layout(names, len(bm.verts))
     if not names or names != list(bm.verts.layers.shape.keys()):
         raise ValueError("Changing shape key layout requires Object Mode")
-    if (len(bm.verts), len(bm.edges), len(bm.faces)) != (
-            len(data.vertices), len(data.edges), len(data.polygons)):
-        raise ValueError("Changing keyed topology requires Object Mode")
     owner = bpy.context.edit_object
     if not owner or owner.data != data or data.users != 1:
         owners = [o for o in bpy.data.objects if o.type == "MESH" and o.data == data
@@ -64,9 +61,11 @@ def capture(data, bm, previous=None):
 
 def _compatible(data, bm, state, previous):
     owner, names = _context(data, bm)
+    # The original Mesh can keep its pre-edit dimensions until the artist
+    # exits Edit Mode. Check incoming dimensions against the live BMesh.
     if (not previous or names != previous["shape_layout"] or names != state["shape_layout"]
             or state["topology"] != previous["topology"]
-            or state["topology"]["counts"][0] != len(bm.verts)
+            or state["topology"]["counts"][:3] != [len(bm.verts), len(bm.edges), len(bm.faces)]
             or state.keys() != previous.keys()
             or any(v[:2] != previous[k][:2] for k, v in state.items() if k.startswith("a:"))):
         raise ValueError("Keyed mesh layout changes require Object Mode")
