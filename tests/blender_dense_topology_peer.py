@@ -52,6 +52,17 @@ def run():
         bmesh.update_edit_mesh(data)
         assert bpy.ops.mesh.extrude_region_move(
             TRANSFORM_OT_translate={"value": (0, 0, sign)}) == {"FINISHED"}
+        # Each operation also creates a standard layer missing on its peer.
+        bm = bmesh.from_edit_mesh(data)
+        assert all(v.co.z == sign for v in bm.faces.active.verts)
+        if p.host:
+            layer = bm.verts.layers.float.new(".sculpt_mask")
+            for v in bm.faces.active.verts:
+                v[layer] = 0.75
+        else:
+            for edge in bm.faces.active.edges:
+                edge.seam = True
+        bmesh.update_edit_mesh(data, destructive=True)
 
     t = time.perf_counter()
     race("dense", extrude)
@@ -70,6 +81,11 @@ def run():
     positions = np.empty((n + 8, 3), "<f4")
     data.vertices.foreach_get("co", positions.ravel())
     assert np.count_nonzero(positions[:, 2] == -1) == np.count_nonzero(positions[:, 2] == 1) == 4
+    mask = np.empty(n + 8, "<f4")
+    data.attributes[".sculpt_mask"].data.foreach_get("value", mask)
+    assert np.array_equal(mask, np.where(positions[:, 2] == 1, 0.75, 0.0))
+    seams = [e for e in data.edges if e.use_seam]
+    assert len(seams) == 4 and all(positions[v, 2] == -1 for e in seams for v in e.vertices)
     assert data.shape_keys.key_blocks[1].data[n // 2].co.z == 0.125
     if multires:
         assert sculpt.capture(obj, state[detail]) == state[detail]

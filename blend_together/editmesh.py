@@ -158,6 +158,11 @@ def can_apply(data, state, previous):
         _limits(state, bool(data.shape_keys))
         if not previous:
             return False
+        if (previous["topology"] == state["topology"] and _layout(previous) != _layout(state)
+                and protected(data, bm)):
+            from . import editstructure
+            editstructure.layer_owner(data, bm, state, previous)
+            return True
         if data.shape_keys:
             from . import editkeys
             return editkeys.can_apply(data, bm, state, previous)
@@ -360,7 +365,11 @@ def apply(data, state, previous):
         return
     if structural:
         if protected(data, bm):
-            raise ValueError("Layer or topology replacement would discard protected data")
+            if state["topology"] != previous["topology"]:
+                raise ValueError("Topology replacement would discard protected data")
+            from . import editstructure
+            editstructure.apply_layers(data, bm, state, previous)
+            return
         _replace(data, bm, state, previous)
         return
     if data.shape_keys:

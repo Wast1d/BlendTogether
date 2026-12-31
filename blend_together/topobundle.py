@@ -93,10 +93,9 @@ def merge(key, bundles):
             layouts.append(topo._layout(dict(plain, shape_layout=[])))
             metadata.append({k: v for k, v in state.items() if k.startswith("shape")})
             keys.append(_keys(state))
-        if (not layouts[0] == layouts[1] == layouts[2] or
-                not metadata[0] == metadata[1] == metadata[2]):
+        if not metadata[0] == metadata[1] == metadata[2]:
             return None
-        layout = layouts[0]
+        layout = topo.common_layout(layouts)
         plan = topo.Plan(meshes, layout, keys)
         count = plan.topology["counts"][0]
         shapes._layout(metadata[0]["shape_layout"], count)

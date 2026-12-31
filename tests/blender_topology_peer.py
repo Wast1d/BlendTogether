@@ -51,7 +51,16 @@ def run():
         for vertex in bm.verts:
             if vertex.co.z == 2 * sign:
                 vertex[bm.verts.layers.deform.active][0] = 0.75 if p.host else 0.5
-        bmesh.update_edit_mesh(data, destructive=False)
+        if p.host:
+            mask = bm.verts.layers.float.new(".sculpt_mask")
+            for v in bm.verts:
+                if v.co.z == 2:
+                    v[mask] = 0.75
+        else:
+            for e in bm.edges:
+                if all(v.co.z == -2 for v in e.verts):
+                    e.seam = True
+        bmesh.update_edit_mesh(data, destructive=True)
 
     def remove():
         select_end()
@@ -72,8 +81,34 @@ def run():
         detail = state["multires/" + model.name]
         assert sculpt.capture(model, detail) == detail
 
+    def add_layer():
+        bm = bmesh.from_edit_mesh(data)
+        if p.host:
+            uv = bm.loops.layers.uv.new("Detail UV")
+            for face in bm.faces:
+                for loop in face.loops:
+                    loop[uv].uv = (0.25, 0.75)
+        else:
+            paint = bm.verts.layers.float_color.new("Paint")
+            for vertex in bm.verts:
+                vertex[paint] = (0.125, 0.5, 0.75, 1)
+        bmesh.update_edit_mesh(data, destructive=True)
+
+    def verify_layers():
+        check(14)
+        bm = bmesh.from_edit_mesh(data)
+        uv = bm.loops.layers.uv["Detail UV"]
+        paint = bm.verts.layers.float_color["Paint"]
+        assert all(tuple(loop[uv].uv) == (0.25, 0.75) for f in bm.faces for loop in f.loops)
+        assert all(tuple(v[paint]) == (0.125, 0.5, 0.75, 1) for v in bm.verts)
+        assert sum(v[bm.verts.layers.float[".sculpt_mask"]] for v in bm.verts) == 3.0
+        assert sum(e.seam for e in bm.edges) == 4
+
     race("extrude", extrude)
     check(14)
+    race("protected-layers", add_layer)
+    verify_layers()
+    print(p.role, "Protected UV, colors, seams and sculpt masks passed", flush=True)
     race("delete", remove)
     check(12)
     barrier("live")

@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import bmesh
 import bpy
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from blend_together import editmesh, editweights, mesh, rig, sync, topobundle
@@ -102,6 +103,15 @@ def run():
     assert dict(rig._PAIR.iter_unpack(raw))[0] == 0.75
     rebase(base, left, painted, final)
     rebase(base, painted, left, final)
+    # The first mask and a weight edit can arrive together on reconnection.
+    mask = ["POINT", "FLOAT", mesh._pack(np.array([0.75] + [0] * 7, "<f4"))]
+    masked = painted | {KEY: painted[KEY] | {"a:.sculpt_mask": mask}}
+    expected = topobundle.merge(KEY, (base, left, masked))
+    assert expected and expected[SKIN] == final[SKIN]
+    values = np.frombuffer(mesh._unpack(expected[KEY]["a:.sculpt_mask"][2], 12 * 4), "<f4")
+    assert values[0] == 0.75 and not values[1:].any()
+    rebase(base, left, masked, expected)
+    rebase(base, masked, left, expected)
     same_name_race(base, left, painted, final)
     print("Bundled topology, non-Basis keys, weight-only races, resume and conflict recovery passed")
 

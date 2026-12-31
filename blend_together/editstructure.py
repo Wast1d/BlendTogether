@@ -111,11 +111,13 @@ def _resize_keys(data, state):
         data.clear_geometry()
         data.vertices.add(len(data.shape_keys.key_blocks[0].data))
         trial.from_mesh(data)
-        old = list(trial.verts)
+        old_count = len(trial.verts)
         # Import before deletion. BMesh otherwise reuses freed slots in a
         # different order, invalidating point indices and the weight layout.
         trial.from_mesh(cage)
-        bmesh.ops.delete(trial, geom=old, context="VERTS")
+        # Importing a new attribute can reallocate the custom data of all
+        # vertices. Acquire fresh wrappers only after the new layers exist.
+        bmesh.ops.delete(trial, geom=trial.verts[:old_count], context="VERTS")
         trial.to_mesh(data)
         if mesh._topology(data) != state["topology"]:
             raise ValueError("Keyed conversion changed the topology")
@@ -261,12 +263,12 @@ def _mapping(source, target, same):
     return result
 
 
-def _verify(obj, bm, state, skin):
+def _verify(obj, bm, state, skin, *, weight_owner=None):
     with editmultires._snapshot(obj, bm) as check:
         actual = mesh.capture(check, state, owner_index={})
         if not editmesh._equivalent(actual, state, mesh._counts(check)):
             raise ValueError("Edit mesh would lose data during conversion")
-    if editweights._capture(obj, bm, state) != skin:
+    if editweights._capture(weight_owner or obj, bm, state) != skin:
         raise ValueError("Edit mesh would lose weights during conversion")
 
 
@@ -320,6 +322,50 @@ def _commit(obj, bm, source, target, mapping, state, previous, skin, old_skin):
     except Exception:
         load(source, previous, old_skin, options, False)
         raise
+
+
+def layer_owner(data, bm, state, previous):
+    """Check that the only layout difference is in supported attributes."""
+    if (data.users - int(data.use_fake_user) != 1
+            or state["topology"] != previous["topology"]
+            or state["shape_layout"] != previous["shape_layout"]):
+        raise ValueError("Layer replacement requires an unchanged single-user cage")
+    if data.shape_keys:
+        plain = [{k: v for k, v in snapshot.items() if not k.startswith("a:")}
+                 for snapshot in (state, previous)]
+        owner, _ = editkeys._compatible(data, bm, *plain)
+        _check_basis(state)
+        return owner
+    if state["shape_layout"]:
+        raise ValueError("Missing local shape keys")
+    return _owner(data, bm)
+
+
+def apply_layers(data, bm, state, previous):
+    """Change UVs, colors or native layers without rebuilding displacement grids."""
+    obj = layer_owner(data, bm, state, previous)
+    with editmultires._snapshot(obj, bm) as source:
+        # Keep Blender's hidden Multires grids, shape UIDs, UV pins, weights
+        # and selection intact. Only the supported attributes are replaced.
+        skin = editweights._capture(obj, bm, previous)
+        target = bpy.data.objects.new(".BlendTogether-layers", source.copy())
+        copy = target.data
+        try:
+            mesh.apply(copy, state, previous)
+            trial = bmesh.new()
+            try:
+                trial.from_mesh(copy, use_shape_key=bool(data.shape_keys),
+                                shape_key_index=obj.active_shape_key_index if data.shape_keys else 0)
+                # The private copy has the live deform indices but doesn't
+                # necessarily have an object with the matching group names.
+                _verify(target, trial, state, skin, weight_owner=obj)
+            finally:
+                trial.free()
+            _commit(obj, bm, source, target, _mapping(source, copy, True),
+                    state, previous, skin, skin)
+        finally:
+            bpy.data.objects.remove(target, do_unlink=True)
+            bpy.data.meshes.remove(copy, do_unlink=False)
 
 
 def apply(data, state, previous, skin=None, old_skin=None, detail=None):

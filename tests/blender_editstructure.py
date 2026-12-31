@@ -8,9 +8,10 @@ from unittest.mock import patch
 
 import bmesh
 import bpy
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from blend_together import animation, editkeys, editstructure, editweights, mesh, rig
+from blend_together import animation, editkeys, editmesh, editstructure, editweights, mesh, rig
 
 
 def make_peer(keyed, weighted, remote):
@@ -216,7 +217,71 @@ def dense():
     bpy.data.meshes.remove(data)
 
 
+def layer_roundtrip(keyed, weighted):
+    obj = make_peer(keyed, weighted, True)
+    data = obj.data
+    original = set(bpy.data.meshes), set(bpy.data.objects), set(bpy.data.shape_keys)
+    if keyed:
+        action = animation.capture(data.shape_keys)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bm = bmesh.from_edit_mesh(data)
+    bpy.ops.mesh.select_all(action="DESELECT")
+    bm.faces.active = min(bm.faces, key=lambda f: f.calc_center_median().z)
+    bm.faces.active.loops[0][bm.loops.layers.uv.active].pin_uv = True
+    v = next(v for v in bm.verts if tuple(v.co) == (1, 1, 1))
+    v.select_set(True)
+    bm.select_history.add(v)
+    next(v for v in bm.verts if v.co.z == -1).hide_set(True)
+    # Include a pending offset on a non-Basis relative shape.
+    if keyed:
+        next(v for v in bm.verts if v.co.x < 0 and v.co.z > 0).co.y += 0.125
+    bmesh.update_edit_mesh(data, destructive=False)
+    before, skin = read(obj)
+    state = before | {
+        "a:New UV": ["CORNER", "FLOAT2", mesh._pack(np.tile(np.array([0.75, 0.25], "<f4"), 24))],
+        "a:Paint": ["POINT", "FLOAT_COLOR", mesh._pack(np.full(32, 0.125, "<f4"))],
+        "a:.sculpt_mask": ["POINT", "FLOAT", mesh._pack(np.full(8, 0.75, "<f4"))],
+        "a:crease_edge": ["EDGE", "FLOAT", mesh._pack(np.full(12, 0.25, "<f4"))],
+    }
+    assert editmesh.can_apply(data, state, before)
+    active = obj.active_shape_key_index, obj.vertex_groups.active_index
+    verify = editstructure._verify
+
+    def fail_commit(owner, *args, **kwargs):
+        if owner == obj:
+            raise ValueError("Simulated layer commit failure")
+        verify(owner, *args, **kwargs)
+
+    def rejected(invalid):
+        try:
+            editmesh.apply(data, invalid, before)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Invalid attribute transaction accepted")
+        assert read(obj) == (before, skin)
+        check_selection(bm)
+
+    rejected(state | {"a:Paint": ["POINT", "FLOAT_COLOR", "damaged"]})
+    with patch.object(editstructure, "_verify", fail_commit):
+        rejected(state)
+    for old, new in ((before, state), (state, before), (before, state)):
+        assert editmesh.can_apply(data, new, old)
+        editmesh.apply(data, new, old)
+        assert read(obj) == (new, skin) and obj.mode == "EDIT"
+        assert active == (obj.active_shape_key_index, obj.vertex_groups.active_index)
+        check_selection(bm)
+    assert original == (set(bpy.data.meshes), set(bpy.data.objects), set(bpy.data.shape_keys))
+    bpy.ops.object.mode_set(mode="OBJECT")
+    assert mesh.capture(data) == state and rig.capture_skin(obj) == skin
+    if keyed:
+        assert animation.capture(data.shape_keys) == action
+    print("Edit layer additions, removals and rollback passed", keyed, weighted)
+
+
 assert bpy.app.background and not bpy.data.filepath
 dense()
 for keys, groups in ((False, False), (False, True), (True, False), (True, True)):
     roundtrip(keys, groups)
+    if keys or groups:
+        layer_roundtrip(keys, groups)

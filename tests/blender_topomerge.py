@@ -76,6 +76,39 @@ def test_layers(data):
     print("Corner UVs, per-point colors and edge seams preserved across topology changes")
 
 
+def first_layers(data):
+    base = mesh.capture(data)
+    top = edit(1)
+    mesh.apply(data, base, top)
+    bottom = min(data.polygons, key=lambda p: p.center.z)
+    face_sets = np.ones(6, "<i4")
+    face_sets[bottom.index] = 3
+    mask = np.array([0.625 if v.co.z < 0 else 0 for v in data.vertices], "<f4")
+    painted = base | {
+        "a:.sculpt_face_set": ["FACE", "INT", mesh._pack(face_sets)],
+        "a:.sculpt_mask": ["POINT", "FLOAT", mesh._pack(mask)],
+    }
+    result = topomerge.merge(base, top, painted)
+    assert result and result == topomerge.merge(base, painted, top)
+    mesh.apply(data, result, base)
+    assert mesh.capture(data) == result
+    for v, value in zip(data.vertices, data.attributes[".sculpt_mask"].data):
+        assert value.value == (0.625 if v.co.z < 0 else 0)
+    for face, value in zip(data.polygons, data.attributes[".sculpt_face_set"].data):
+        assert value.value == (3 if face.center.z < -0.75 else 1)
+    mesh.apply(data, base, result)
+    assert topomerge.merge(base, edit(-1, "delete"), painted) is None
+    mesh.apply(data, base)
+    # A new UV map has no unique default for the other branch's new loops.
+    uv = ["CORNER", "FLOAT2", mesh._pack(np.ones(48, "<f4"))]
+    assert topomerge.merge(base, top, base | {"a:Unwrap": uv}) is None
+    face_sets[0] = 0
+    bad = painted | {"a:.sculpt_face_set": ["FACE", "INT", mesh._pack(face_sets)]}
+    assert topomerge.merge(base, top, bad) is None
+    assert topomerge.merge(base, top, painted | {"a:.sculpt_mask": ["POINT", "FLOAT", "bad"]}) is None
+    print("New masks and face sets followed the opposite extrusion")
+
+
 def test_rebase(data):
     # Two disconnected cubes in one mesh permit four independent regions.
     bpy.ops.object.mode_set(mode="EDIT")
@@ -240,6 +273,7 @@ def run():
     points[[0, 2]] = points[[2, 0]]
     assert topomerge.merge(base, {**top, "p:0": mesh._pack(points)}, bottom) is None
     print("Opposite extrusions, deletions and moves round-tripped through native Edit Mode")
+    first_layers(data)
     test_rebase(data)
     bpy.ops.wm.read_factory_settings(use_empty=False)
     test_layers(bpy.context.object.data)

@@ -44,6 +44,26 @@ def _layout(state):
     return result
 
 
+def common_layout(layouts):
+    """Missing standard layers have native defaults, unlike UV and color maps."""
+    base, left, right = layouts
+    if base == left == right:
+        return base
+    combined = {**base, **left, **right}
+    for key, spec in combined.items():
+        if all(layer.get(key) == spec for layer in layouts):
+            continue
+        name = key[2:]
+        if mesh._STANDARD.get(name) != spec or any(
+                key in layer and layer[key] != spec for layer in layouts):
+            raise ValueError("Incompatible mesh layers")
+        if key in base and name != ".sculpt_mask":
+            raise ValueError("Layer removed while editing topology")
+        if name == ".sculpt_face_set" and key in left and key in right:
+            raise ValueError("Ambiguous new face sets")
+    return combined
+
+
 def _labels(rows):
     """Intern complete equal rows. Never match geometric elements by distance."""
     if not len(rows):
@@ -234,6 +254,16 @@ class Plan:
             fields = {None: position}
             for name, (_, kind, _, values) in mesh._read_attributes(state, counts, None).items():
                 fields["a:" + name] = values.reshape(-1, mesh._FORMAT[kind][2])
+            for field, (domain, kind) in layout.items():
+                if field in fields:
+                    if (field == "a:.sculpt_face_set" and field not in meshes[0]
+                            and fields[field].min(initial=1) < 1):
+                        raise ValueError("Unexpected initial face set")
+                    continue
+                default = 1 if field == "a:.sculpt_face_set" else 0
+                _, dtype, width = mesh._FORMAT[kind]
+                shape = counts[mesh._DOMAINS.index(domain)], width
+                fields[field] = np.broadcast_to(np.array(default, dtype), shape)
             if keys:
                 if keys[i] and not np.array_equal(keys[i]["kp:0:"], position):
                     raise ValueError("Inconsistent Basis")
@@ -362,9 +392,7 @@ class Plan:
 def merge(base, local, remote):
     """Merge a plain mesh, declining ambiguous or overlapping changes."""
     try:
-        layout = _layout(base)
-        if _layout(local) != layout or _layout(remote) != layout:
-            return None
+        layout = common_layout([_layout(s) for s in (base, local, remote)])
         return Plan((base, local, remote), layout).encode()
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError):
         return None
