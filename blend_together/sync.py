@@ -193,10 +193,12 @@ def merge(topic, base, local, remote, conflicts, geometry, *, allow_topology=Tru
         if ours == original or ours == theirs:
             continue
         if original != theirs:
-            if (topic.startswith("object/") and key in ("location", "scale")
-                    and all(base.get(k) == local.get(k) == remote.get(k)
-                            for k in ("parent", "inverse", "rotation_mode"))
-                    and all(isinstance(v, list) and len(v) == 3 and
+            lattice_point = topic.startswith("lattice/") and key.startswith("p:")
+            object_vector = (topic.startswith("object/") and key in ("location", "scale")
+                             and all(base.get(k) == local.get(k) == remote.get(k)
+                                     for k in ("parent", "inverse", "rotation_mode")))
+            if ((lattice_point or object_vector)
+                    and all(isinstance(v, list) and len(v) == (4 if lattice_point else 3) and
                             all(type(n) in (float, int) for n in v)
                             for v in (original, ours, theirs))):
                 axes = theirs.copy()

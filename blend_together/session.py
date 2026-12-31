@@ -556,6 +556,9 @@ class Session:
             return scene.pencil_busy(name)
         if kind in {"lattice", "curve", "font", "curve_slots"}:
             data = (bpy.data.lattices if kind == "lattice" else bpy.data.curves).get(name)
+            if kind == "lattice" and data and data.is_editmode:
+                return key in self.adapter.warnings or not scene.lattice.can_apply(
+                    data, self.replica.wanted.get(key), previous.get(key))
             return bool(data and data.is_editmode)
         if kind in ("slots", "mesh"):
             data = bpy.data.meshes.get(name)

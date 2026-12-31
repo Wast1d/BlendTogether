@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Lattice cages. Read live edit coordinates, apply only in Object Mode.
+"""Read and update compatible lattice cages without leaving Edit Mode.
 
-One point is one merge field. Dimensions change the interpretation of every
-point, so the session merges 'layout' changes atomically. Selection stays local.
+Each control point has three coordinates and a soft-body weight. Resolution
+changes are atomic. Selection stays local.
 """
 
 import math
@@ -49,11 +49,42 @@ def _owner(data):
     return owners[0] if len(owners) == 1 else None
 
 
-def _groups(data, obj):
+def _modal():
+    observer = {"BLEND_TOGETHER_OT_observe_pointer", "blend_together.observe_pointer"}
+    return any(op.bl_idname not in observer for w in bpy.context.window_manager.windows
+               for op in w.modal_operators)
+
+
+def _groups(data, obj, previous=None, *, reuse=False):
     if not obj or not obj.vertex_groups:
         return []
     if len(obj.vertex_groups) > _MAX_GROUPS:
         raise ValueError("Too many lattice groups")
+    if data.is_editmode:
+        # LatticePoint.groups indexes the original array with an edit point
+        # on some Blender versions. Even iterating it can crash the process.
+        # Refresh the persistent data through Blender and read a private,
+        # non-edit copy. Never flush a transform while Blender owns it.
+        same = previous and previous.get("layout") == _layout(data)
+        if _modal():
+            if same:
+                return previous["groups"]
+            raise ValueError("Waiting for the active lattice operator")
+        # A flush dirties the dependency graph. Reuse group assignments
+        # on motion ticks until the next audit or a remote cage update.
+        if reuse and same and isinstance(previous, _Snapshot) and (
+                [(g[0], g[1]) for g in previous["groups"]] ==
+                sorted((g.name, g.lock_weight) for g in obj.vertex_groups)):
+            return previous["groups"]
+        if obj.mode != "EDIT" or not obj.update_from_editmode():
+            raise ValueError("Cannot sample lattice weights")
+        snapshot = data.copy()
+        try:
+            if snapshot.is_editmode or len(snapshot.points) != len(data.points):
+                raise ValueError("Invalid lattice weight snapshot")
+            return _groups(snapshot, obj)
+        finally:
+            bpy.data.lattices.remove(snapshot, do_unlink=False)
     groups = [[g.name, g.lock_weight, []] for g in obj.vertex_groups]
     count = 0
     for i, point in enumerate(data.points):
@@ -66,8 +97,8 @@ def _groups(data, obj):
     return sorted(groups, key=lambda group: group[0])
 
 
-def capture(data, previous=None):
-    """Read the edit cage directly without committing the artist's edit session."""
+def capture(data, previous=None, *, reuse_groups=False):
+    """Sample the live edit cage without leaving Edit Mode."""
     _guard(data)
     layout = _layout(data)
     n = _size(layout)
@@ -75,7 +106,7 @@ def capture(data, previous=None):
         raise ValueError("Lattice resolution differs from Blender point count")
     owner = _owner(data)
     fields = {"layout": layout, "outside": data.use_outside,
-              "mask": data.vertex_group, "groups": _groups(data, owner)}
+              "mask": data.vertex_group, "groups": _groups(data, owner, previous, reuse=reuse_groups)}
     for k in _INTERP:
         fields[k] = getattr(data, k)
     coords = np.empty((n, 3), dtype=np.float32)
@@ -153,11 +184,25 @@ def _write_groups(obj, groups):
         obj.vertex_groups.active_index = obj.vertex_groups[active_name].index
 
 
+def can_apply(data, state, previous):
+    """Only point coordinates and soft-body weights may change in a live cage."""
+    if not state or not previous or not isinstance(state, dict) or _modal():
+        return False
+    try:
+        _guard(data)
+        owner = _owner(data)
+        return bool(owner and owner.mode == "EDIT" and owner.is_editable and not owner.library
+                    and not owner.override_library and data.is_editmode and
+                    state.get("layout") == _layout(data) and
+                    all(state.get(key) == previous[key] for key in
+                        ("layout", "outside", "mask", "groups", *_INTERP)))
+    except (ValueError, KeyError, TypeError, RuntimeError):
+        return False
+
+
 def apply(data, state, previous=None):
     """Apply a merged snapshot. 'previous' must be a fresh local capture."""
     _guard(data)
-    if data.is_editmode:
-        raise ValueError("Return to Object Mode to receive lattice changes")
     if not isinstance(state, dict):
         raise ValueError("Invalid lattice snapshot")
     n = _size(state.get("layout"))
@@ -168,7 +213,16 @@ def apply(data, state, previous=None):
     owner = _owner(data)
     groups = state.get("groups")
     _validate_groups(groups, n)
-    if groups and (not owner or owner.mode != "OBJECT" or not owner.is_editable):
+    editing = data.is_editmode
+    if editing:
+        if _modal():
+            raise ValueError("Waiting for the active lattice operator")
+        current = capture(data, previous)
+        if ((previous is not None and current != previous) or
+                not can_apply(data, state, current)):
+            raise ValueError("Lattice settings and groups require Object Mode")
+        previous = current
+    elif groups and (not owner or owner.mode != "OBJECT" or not owner.is_editable):
         raise ValueError("Weighted lattices require a single editable owner in Object Mode")
     if owner and (owner.library or owner.override_library or not owner.is_editable):
         raise ValueError("Cannot edit a linked lattice owner")
@@ -216,7 +270,7 @@ def apply(data, state, previous=None):
         if weight_changed:
             # Scalar RNA assignment clamps zero to 0.01. Bulk writes preserve it.
             data.points.foreach_set("weight_softbody", points[:, 3].copy())
-    if owner and (resized or groups != _groups(data, owner)):
+    if not editing and owner and (resized or groups != _groups(data, owner)):
         _write_groups(owner, groups)
     if data.vertex_group != state["mask"]:
         data.vertex_group = state["mask"]

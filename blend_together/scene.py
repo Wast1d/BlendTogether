@@ -413,7 +413,7 @@ class Scene:
                     self.rescan = True
                     continue
                 try:
-                    value = lattice.capture(data, old)
+                    value = lattice.capture(data, old, reuse_groups=key not in topics)
                 except (ValueError, RuntimeError) as exc:
                     self.warnings[key] = str(exc)
                     continue
@@ -497,11 +497,13 @@ class Scene:
                 self.refresh.clear()
                 self.dirty.clear()
                 return sample
+        self.refresh.update(k for k in topics if k.startswith("lattice/"))
         return self._scan(previous, full, force, rolling)
 
     def _scan(self, previous, full=False, force=False, rolling=False, prepared=None):
         scene = self.scene()
         now = time.monotonic()
+        reuse_lattice_groups = rolling and not full and not force and now < self.next_audit
         # Sample one fifth of untouched Object Mode meshes per timer audit.
         # An explicit snapshot still walks every mesh. Geometry notifications,
         # remote edits, mode changes and new objects always take priority.
@@ -592,7 +594,8 @@ class Scene:
                         continue
                 try:
                     if obj.type == "LATTICE":
-                        result[topic] = lattice.capture(data, previous.get(topic))
+                        result[topic] = lattice.capture(
+                            data, previous.get(topic), reuse_groups=reuse_lattice_groups and topic not in self.refresh)
                     else:
                         result[topic] = curves.capture(data)
                 except (ValueError, RuntimeError, TypeError) as exc:
@@ -1035,7 +1038,7 @@ class Scene:
             shaders.apply(mat, values)
         elif kind in ("lattice", "curve", "font"):
             data = (bpy.data.lattices if kind == "lattice" else bpy.data.curves).get(name)
-            if not local(data) or data.is_editmode:
+            if not local(data) or (kind != "lattice" and data.is_editmode):
                 raise ValueError("Missing or busy " + kind)
             if kind == "lattice":
                 lattice.apply(data, values, previous)
