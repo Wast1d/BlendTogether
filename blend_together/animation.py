@@ -11,9 +11,13 @@ import re
 
 import bpy
 
-from . import shaders
+from . import rig, shaders
 
 _TRANSFORMS = {"location", "scale", "rotation_quaternion", "rotation_euler", "rotation_axis_angle"}
+# Keep the animation whitelist aligned with the pose fields that the rig
+# adapter actually serializes. Blender versions may expose different controls.
+_POSE_FIELDS = frozenset(k for k in rig._POSE if k in bpy.types.PoseBone.bl_rna.properties
+                         and bpy.types.PoseBone.bl_rna.properties[k].is_animatable)
 _FIELDS = {
     "OBJECT": _TRANSFORMS | {"delta_location", "delta_scale", "delta_rotation_euler",
                              "delta_rotation_quaternion", "color", "hide_render", "hide_viewport"},
@@ -52,7 +56,8 @@ def _allowed(owner, path):
         return True
     if kind == "OBJECT":
         bone = _BONE.fullmatch(path)
-        return bool((bone and bone[2] in _TRANSFORMS) or _CONSTRAINT.fullmatch(path))
+        return bool((bone and (bone[2] in _TRANSFORMS or bone[2] in _POSE_FIELDS))
+                    or _CONSTRAINT.fullmatch(path))
     if kind == "KEY":
         return bool(_SHAPE.fullmatch(path))
     if kind == "NODETREE" and owner.type == "SHADER":

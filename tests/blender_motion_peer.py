@@ -10,12 +10,48 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import blender_advanced as peer
-from blend_together import register, ui, unregister
+from blend_together import animation, register, ui, unregister
 
 
 def modal(*ids):
     ops = [SimpleNamespace(bl_idname=name) for name in ids]
     return SimpleNamespace(windows=[SimpleNamespace(modal_operators=ops)])
+
+
+def bendy_bones(room):
+    scene = bpy.context.scene
+    if peer.host:
+        bpy.ops.object.armature_add()
+        arm = bpy.context.object
+        arm.name = "Ribbon"
+        bone = arm.pose.bones[0]
+        bone.bone.bbone_segments = 4
+        for frame, amount in ((1, 0.125), (12, 0.75)):
+            bone.bbone_scalein[2] = bone.ik_stretch = amount
+            bone.keyframe_insert(data_path="bbone_scalein", index=2, frame=frame)
+            bone.keyframe_insert(data_path="ik_stretch", frame=frame)
+        scene.frame_set(1)
+        peer.until("guest scale", lambda: bone.bbone_scalein[0] == 2.5)
+        bone.bbone_scalein[1] = 1.5
+        bpy.context.view_layer.update()
+        peer.wait("host-scale")
+    else:
+        peer.until("animated rig", lambda: "anim/object/Ribbon" in room.replica.server)
+        arm = bpy.data.objects["Ribbon"]
+        bone = arm.pose.bones[0]
+        scene.frame_set(12)
+        assert bone.ik_stretch == bone.bbone_scalein[2] == 0.75
+        bone.bbone_scalein[0] = 2.5
+        bpy.context.view_layer.update()
+        peer.until("host scale", lambda: bone.bbone_scalein[1] == 1.5)
+        peer.signal("host-scale")
+    peer.until("rig settled", lambda: not room.replica.waiting and not room.replica.pending)
+    assert bone.bone.bbone_segments == 4
+    assert bone.ik_stretch == bone.bbone_scalein[2] == (0.125 if peer.host else 0.75)
+    assert room.replica.server["anim/object/Ribbon"] == animation.capture(arm)
+    pose = room.replica.server["rig/Ribbon"]["pose/" + bone.name]
+    assert pose["ik_stretch"] == 0.125 and pose["bbone_scalein"] == [2.5, 1.5, 0.125]
+    print(peer.role, "live Bendy Bone and IK animation with separate playheads passed", flush=True)
 
 
 def run():
@@ -67,6 +103,7 @@ def run():
         peer.signal("restored")
         peer.until("final", lambda: cube.scale.y == 2 and cube.rotation_euler.z == 0.75)
         peer.signal("final")
+    bendy_bones(room)
     peer.until("settled", lambda: not room.replica.waiting and not room.replica.pending)
     assert not room.replica.conflicts and not room.adapter.failures
     peer.signal("ok")

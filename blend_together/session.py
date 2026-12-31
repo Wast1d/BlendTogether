@@ -40,6 +40,8 @@ def _animated_field(domain, name, path, sample):
             suffix = "/" + bpy.utils.unescape_identifier(bone[1])
             if bone[2].startswith("rotation_"):
                 return topic, ("rotation" + suffix, 1)
+            if bone[2] in animation._POSE_FIELDS:
+                return topic, ("pose" + suffix, bone[2])
             return topic, (bone[2] + suffix,)
         constraint = animation._CONSTRAINT.fullmatch(path)
         if constraint:

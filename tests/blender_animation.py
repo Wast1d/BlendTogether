@@ -9,7 +9,7 @@ import sys
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from blend_together import animation, sync
+from blend_together import animation, rig, session, sync
 
 
 def roundtrip(source, target):
@@ -115,6 +115,58 @@ def pose_and_keys():
     roundtrip(a.data.shape_keys, b.data.shape_keys)
 
 
+def bendy_bones():
+    bpy.ops.object.armature_add()
+    arm = bpy.context.object
+    bone = arm.pose.bones[0]
+    bone.name = 'Control "R" / 目'
+    bone.bone.bbone_segments = 4
+    other = bpy.data.objects.new("Bendy replica", arm.data.copy())
+    bpy.context.scene.collection.objects.link(other)
+    bpy.context.view_layer.update()
+    props = bone.bl_rna.properties
+    fields = [k for k in rig._POSE if hasattr(bone, k) and props[k].is_animatable]
+    assert {"bbone_scalein", "bbone_rollin", "ik_stretch", "ik_max_y"} <= set(fields)
+    for frame, amount in ((1, 0.125), (12, 0.75)):
+        bone.location.x = amount
+        bone.keyframe_insert(data_path="location", index=0, frame=frame)
+        for field in fields:
+            if field == "bbone_scalein":
+                # Only one axis is animated. A local change to another axis
+                # must still reach a peer whose playhead is on another frame.
+                bone.bbone_scalein[2] = amount
+                bone.keyframe_insert(data_path=field, index=2, frame=frame)
+                continue
+            value = (frame == 12 if props[field].type == "BOOLEAN" else
+                     -amount if field.startswith("ik_min_") else amount)
+            if props[field].array_length:
+                value = [value] * props[field].array_length
+            setattr(bone, field, value)
+            assert bone.keyframe_insert(data_path=field, frame=frame)
+    channels = roundtrip(arm, other)
+    topic, action = "rig/" + arm.name, "anim/object/" + arm.name
+    field = "pose/" + bone.name
+    for frame in (1, 5, 12):
+        bpy.context.scene.frame_set(frame)
+        state = rig.capture(arm)
+        assert rig.capture(other)[field] == state[field]
+        if frame == 1:
+            initial = {topic: state, action: channels}
+    assert initial[topic][field]["ik_stretch"] != state[field]["ik_stretch"]
+    bone.bbone_scalein[0] = 2.5
+    latest = {topic: rig.capture(arm), action: channels}
+    expected = copy.deepcopy(initial[topic][field])
+    expected["bbone_scalein"][0] = 2.5
+    filtered = session._with_evaluation(latest, initial, {topic})
+    assert filtered[topic][field] == expected
+    assert latest[topic][field]["bbone_scalein"][2] == 0.75
+    assert initial[topic][field]["bbone_scalein"][0] != 2.5
+    bad = {f'0:{bone.path_from_id()}["custom"]': next(iter(channels.values()))}
+    rejects(other, bad)
+    assert animation.capture(other) == channels
+    print("Bendy Bone, IK and pose control animation passed", len(fields), "properties")
+
+
 def material_and_camera():
     src, dst = [bpy.data.materials.new(name) for name in ("Stone", "Stone B")]
     if bpy.app.version < (5, 0, 0):
@@ -154,6 +206,7 @@ def slots():
 
 channels()
 pose_and_keys()
+bendy_bones()
 material_and_camera()
 slots()
 print("Animation tests passed")
